@@ -586,6 +586,33 @@ impl ActionHandler for HostActionDriver {
 
         results
     }
+
+    fn on_timeline_fork(&mut self, parent: &str, child: &str) -> Result<(), VmError> {
+        let mut mgr = self.overlays.lock().map_err(|_| VmError::HostError {
+            syscall: "fork".to_owned(),
+            detail: "overlay manager mutex poisoned".to_owned(),
+        })?;
+        let _ = mgr
+            .fork_overlay(parent, child)
+            .map_err(|e| e.into_vm_error("fork"))?;
+        Ok(())
+    }
+
+    fn on_timeline_checkout(&mut self, timeline: &str) -> Result<(), VmError> {
+        self.set_active_timeline(timeline)
+            .map_err(|e| e.into_vm_error("checkout"))
+    }
+
+    fn on_timeline_drop(&mut self, timeline: &str) -> Result<(), VmError> {
+        let mut mgr = self.overlays.lock().map_err(|_| VmError::HostError {
+            syscall: "drop_timeline".to_owned(),
+            detail: "overlay manager mutex poisoned".to_owned(),
+        })?;
+        let _ = mgr
+            .remove_overlay(timeline)
+            .map_err(|e| e.into_vm_error("drop_timeline"))?;
+        Ok(())
+    }
 }
 
 fn approval_str(policy: ApprovalPolicy) -> &'static str {
@@ -660,8 +687,12 @@ pub fn apply_file_mutations(
     store: &mut BasisStore,
     mutations: &[FileMutation],
 ) -> Result<Vec<CellId>, HostError> {
+    let active_timeline = store.active_timeline().name().to_owned();
     let mut invalidated = Vec::new();
     for m in mutations {
+        if m.timeline != active_timeline {
+            continue;
+        }
         let key = format!("file:{}", m.relative_path);
         let matching = store.query(&QueryFilter::key_prefix(&key))?;
         for cell in matching {

@@ -43,6 +43,22 @@ pub trait ActionHandler {
     ) -> Vec<CapabilitySchema> {
         Vec::new()
     }
+
+    /// Lifecycle hook invoked after `fork(child)` creates a child timeline from `parent`,
+    /// allowing the host to materialize an isolated CoW workspace overlay.
+    fn on_timeline_fork(&mut self, _parent: &str, _child: &str) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    /// Lifecycle hook invoked after `checkout(timeline)` switches the active timeline.
+    fn on_timeline_checkout(&mut self, _timeline: &str) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    /// Lifecycle hook invoked after `drop_timeline(timeline, reason)` abandons a fork.
+    fn on_timeline_drop(&mut self, _timeline: &str) -> Result<(), VmError> {
+        Ok(())
+    }
 }
 
 /// Request passed from the `verify(oracle, opts)` syscall to the host [`OracleHandler`].

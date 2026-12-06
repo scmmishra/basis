@@ -410,43 +410,82 @@ impl OverlayManager {
         }
 
         let patch = diff_out.stdout;
-        if patch.is_empty() {
+        let mut applied = false;
+        let patch_bytes = patch.len();
+
+        if !patch.is_empty() {
+            let mut apply_child = Command::new("git")
+                .arg("-C")
+                .arg(target_dir)
+                .args(["apply", "--whitespace=nowarn", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    HostError::PatchMergeError(format!("failed to spawn git apply: {e}"))
+                })?;
+
+            if let Some(mut stdin) = apply_child.stdin.take() {
+                stdin.write_all(&patch).map_err(|e| {
+                    HostError::PatchMergeError(format!("failed to pipe patch to git apply: {e}"))
+                })?;
+            }
+
+            let apply_out = apply_child
+                .wait_with_output()
+                .map_err(|e| HostError::PatchMergeError(format!("git apply wait failed: {e}")))?;
+
+            if !apply_out.status.success() {
+                return Err(HostError::PatchMergeError(format!(
+                    "git apply failed on target overlay '{target}': {}",
+                    String::from_utf8_lossy(&apply_out.stderr).trim()
+                )));
+            }
+            applied = true;
+        }
+
+        // Also copy any newly created untracked files from child overlay (excluding .basis/.git).
+        let untracked_out = Command::new("git")
+            .arg("-C")
+            .arg(child_dir)
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+            .map_err(|e| {
+                HostError::PatchMergeError(format!("failed to run git ls-files: {e}"))
+            })?;
+
+        if untracked_out.status.success() {
+            let mut copied_bytes = 0usize;
+            for rel in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+                let rel = rel.trim();
+                if rel.is_empty()
+                    || rel == ".basis"
+                    || rel.starts_with(".basis/")
+                    || rel == ".git"
+                    || rel.starts_with(".git/")
+                {
+                    continue;
+                }
+                let src = self.resolve_path(child, rel)?;
+                let dst = self.resolve_path(target, rel)?;
+                if let Some(parent) = dst.absolute.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let bytes = fs::read(&src.absolute)?;
+                copied_bytes += bytes.len();
+                fs::write(&dst.absolute, bytes)?;
+                applied = true;
+            }
             return Ok(PatchMergeReport {
-                patch_bytes: 0,
-                applied: false,
+                patch_bytes: patch_bytes + copied_bytes,
+                applied,
             });
         }
 
-        let mut apply_child = Command::new("git")
-            .arg("-C")
-            .arg(target_dir)
-            .args(["apply", "--whitespace=nowarn", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| HostError::PatchMergeError(format!("failed to spawn git apply: {e}")))?;
-
-        if let Some(mut stdin) = apply_child.stdin.take() {
-            stdin.write_all(&patch).map_err(|e| {
-                HostError::PatchMergeError(format!("failed to pipe patch to git apply: {e}"))
-            })?;
-        }
-
-        let apply_out = apply_child
-            .wait_with_output()
-            .map_err(|e| HostError::PatchMergeError(format!("git apply wait failed: {e}")))?;
-
-        if !apply_out.status.success() {
-            return Err(HostError::PatchMergeError(format!(
-                "git apply failed on target overlay '{target}': {}",
-                String::from_utf8_lossy(&apply_out.stderr).trim()
-            )));
-        }
-
         Ok(PatchMergeReport {
-            patch_bytes: patch.len(),
-            applied: true,
+            patch_bytes,
+            applied,
         })
     }
 }

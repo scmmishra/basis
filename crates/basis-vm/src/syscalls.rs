@@ -469,13 +469,16 @@ fn syscall_drop_timeline(
         });
     }
     let epitaph_cell = c.store.drop_timeline_with_epitaph(&name, &reason)?;
+    c.host.actions.on_timeline_drop(&name)?;
     let payload = c.store.read_blob(epitaph_cell.payload_ref())?;
     cell_to_lua(lua, &epitaph_cell, &payload).map_err(map_lua_err)
 }
 
 fn syscall_fork(lua: &Lua, c: &mut TurnContext<'_, '_>, name: String) -> Result<Table, VmError> {
     c.record_syscall("fork", &name);
+    let parent_name = c.store.active_timeline().name().to_owned();
     let timeline = c.store.fork(name)?;
+    c.host.actions.on_timeline_fork(&parent_name, timeline.name())?;
     timeline_to_lua(lua, &timeline).map_err(map_lua_err)
 }
 
@@ -499,6 +502,7 @@ fn syscall_checkout(
     }
 
     let timeline = c.store.checkout(&name)?.clone();
+    c.host.actions.on_timeline_checkout(timeline.name())?;
     timeline_to_lua(lua, &timeline).map_err(map_lua_err)
 }
 
