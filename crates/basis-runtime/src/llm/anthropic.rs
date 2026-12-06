@@ -415,7 +415,9 @@ impl AnthropicClient {
 
         let new_expires_at = unix_now_secs()?.saturating_add(refreshed.expires_in);
         let updated = AntCredentialsFile {
-            version: Some(CREDENTIALS_FILE_VERSION.to_owned()),
+            version: creds
+                .version
+                .or_else(|| Some(CREDENTIALS_FILE_VERSION.to_owned())),
             kind: Some("oauth_token".to_owned()),
             access_token: refreshed.access_token.clone(),
             expires_at: Some(new_expires_at),

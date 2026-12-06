@@ -92,8 +92,10 @@ pub(crate) struct TurnContext<'a, 'h> {
     pub(crate) syscalls: Vec<SyscallRecord>,
     pub(crate) pinned_lenses: Vec<CellId>,
     pub(crate) ephemeral_pins: Vec<CellId>,
+    pub(crate) unpinned_lenses: Vec<CellId>,
     pub(crate) replies: Vec<String>,
     pub(crate) done_cell: Option<Cell>,
+    pub(crate) pending_approval: Option<(String, serde_json::Value)>,
     pub(crate) skill_cache: BTreeMap<String, RegistryKey>,
     pub(crate) loading_skills: BTreeSet<String>,
 }
@@ -110,8 +112,10 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             syscalls: Vec::new(),
             pinned_lenses: Vec::new(),
             ephemeral_pins: Vec::new(),
+            unpinned_lenses: Vec::new(),
             replies: Vec::new(),
             done_cell: None,
+            pending_approval: None,
             skill_cache: BTreeMap::new(),
             loading_skills: BTreeSet::new(),
         }
@@ -122,6 +126,7 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             syscalls: self.syscalls,
             pinned_lenses: self.pinned_lenses,
             ephemeral_pins: self.ephemeral_pins,
+            unpinned_lenses: self.unpinned_lenses,
             replies: self.replies,
             done_cell: self.done_cell,
         }
@@ -135,6 +140,7 @@ impl<'a, 'h> TurnContext<'a, 'h> {
     }
 
     fn pin_id(&mut self, id: CellId, ephemeral: bool) {
+        self.unpinned_lenses.retain(|&cid| cid != id);
         if ephemeral {
             if !self.pinned_lenses.contains(&id) && !self.ephemeral_pins.contains(&id) {
                 self.ephemeral_pins.push(id);
@@ -144,6 +150,14 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             if !self.pinned_lenses.contains(&id) {
                 self.pinned_lenses.push(id);
             }
+        }
+    }
+
+    fn unpin_id(&mut self, id: CellId) {
+        self.pinned_lenses.retain(|&cid| cid != id);
+        self.ephemeral_pins.retain(|&cid| cid != id);
+        if !self.unpinned_lenses.contains(&id) {
+            self.unpinned_lenses.push(id);
         }
     }
 }
@@ -409,6 +423,11 @@ fn syscall_query(
         return Ok(result);
     }
 
+    let has_unpin = !parsed.unpin_ids.is_empty();
+    for &id in &parsed.unpin_ids {
+        c.unpin_id(id);
+    }
+
     let ephemeral = parsed.ephemeral;
     let cells = match parsed.pin_mode {
         PinMode::ExplicitIds(ids) if !parsed.has_filter_fields => {
@@ -440,6 +459,7 @@ fn syscall_query(
             }
             cells
         }
+        PinMode::None if has_unpin && !parsed.has_filter_fields => Vec::new(),
         PinMode::None => c.store.query(&parsed.filter)?,
     };
 
@@ -519,6 +539,8 @@ fn syscall_merge(
         Some(t) => c.store.merge_with_targets(&branch, &t)?,
         None => c.store.merge(&branch)?,
     };
+    let active_name = c.store.active_timeline().name().to_owned();
+    c.host.actions.on_timeline_merge(&branch, &active_name)?;
 
     let tbl = lua.create_table().map_err(map_lua_err)?;
     let merged = lua.create_table().map_err(map_lua_err)?;
@@ -568,7 +590,15 @@ fn syscall_act(
         action,
         args: args_json,
     };
-    let output = c.host.actions.execute(&request, &active_caps)?;
+    let output = match c.host.actions.execute(&request, &active_caps) {
+        Ok(out) => out,
+        Err(VmError::ApprovalRequired { action, args }) => {
+            // Sticky flag so guest `pcall(act, ...)` cannot swallow a human approval gate.
+            c.pending_approval = Some((action.clone(), args.clone()));
+            return Err(VmError::ApprovalRequired { action, args });
+        }
+        Err(err) => return Err(err),
+    };
     let cell = c
         .store
         .put_observed(output.key, &output.payload, Vec::new())?;
@@ -672,15 +702,17 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
             })?,
     };
 
-    let req_budget = match opts.get::<Value>("budget").map_err(map_lua_err)? {
-        Value::Nil => parent.budget().remaining(),
-        v => lua
-            .from_value::<BudgetLimits>(v)
-            .map_err(|e| VmError::InvalidArgument {
-                syscall: "spawn".to_owned(),
-                detail: format!("invalid 'budget': {e}"),
-            })?,
+    let explicit_budget = match opts.get::<Value>("budget").map_err(map_lua_err)? {
+        Value::Nil => None,
+        v => Some(
+            lua.from_value::<BudgetLimits>(v)
+                .map_err(|e| VmError::InvalidArgument {
+                    syscall: "spawn".to_owned(),
+                    detail: format!("invalid 'budget': {e}"),
+                })?,
+        ),
     };
+    let req_budget = explicit_budget.unwrap_or_else(|| parent.budget().remaining());
 
     // Enforce strict attenuation against both the active timeline and turn principal ceiling.
     let attenuated = parent.spawn_child(&name, &req_caps, req_budget)?;
@@ -692,7 +724,7 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
     let request = SpawnRequest {
         name: attenuated.name().to_owned(),
         capabilities: attenuated.capabilities().clone(),
-        budget: attenuated.budget().limits(),
+        budget: explicit_budget.map(|_| attenuated.budget().limits()),
         prompt,
         model,
     };
@@ -898,6 +930,12 @@ fn enter_syscall<'a, 'ctx, 'h>(
     if guard.done_cell.is_some() {
         return Err(mlua::Error::external(DoneSignal));
     }
+    if let Some((ref action, ref args)) = guard.pending_approval {
+        return Err(to_lua_err(VmError::ApprovalRequired {
+            action: action.clone(),
+            args: args.clone(),
+        }));
+    }
     Ok(guard)
 }
 
@@ -982,6 +1020,7 @@ enum PinMode {
 struct ParsedQuery {
     filter: QueryFilter,
     pin_mode: PinMode,
+    unpin_ids: Vec<CellId>,
     ephemeral: bool,
     capabilities: Option<String>,
     has_filter_fields: bool,
@@ -995,6 +1034,7 @@ const KNOWN_QUERY_KEYS: &[&str] = &[
     "key_prefix",
     "text_contains",
     "pin",
+    "unpin",
     "ephemeral",
     "capabilities",
 ];
@@ -1039,6 +1079,7 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
         return Ok(ParsedQuery {
             filter: QueryFilter::all(),
             pin_mode: PinMode::None,
+            unpin_ids: Vec::new(),
             ephemeral: false,
             capabilities: None,
             has_filter_fields: false,
@@ -1121,9 +1162,12 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
         }
     };
 
+    let unpin_ids = extract_optional_cell_id_list("query", Some(&tbl), "unpin")?.unwrap_or_default();
+
     Ok(ParsedQuery {
         filter,
         pin_mode,
+        unpin_ids,
         ephemeral,
         capabilities,
         has_filter_fields,

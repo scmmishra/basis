@@ -85,6 +85,27 @@ impl OverlayManager {
         let mut timelines = BTreeMap::new();
         timelines.insert("main".to_owned(), canon_main);
 
+        // Auto-discover persisted fork overlays created in earlier sessions (skipping
+        // internal dot-directories such as `.snapshots`).
+        if let Ok(entries) = fs::read_dir(&canon_overlays) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                if name == "main" || name.starts_with('.') || validate_timeline_segment(&name).is_err()
+                {
+                    continue;
+                }
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    timelines.insert(name, canon);
+                }
+            }
+        }
+
         Ok(Self {
             overlays_root: canon_overlays,
             timelines,
@@ -139,8 +160,7 @@ impl OverlayManager {
         let strategy = if !dst_inside_src {
             clone_tree_cow(&parent_dir, &child_dir, &self.overlays_root)?
         } else {
-            copy_dir_recursive(&parent_dir, &child_dir, Some(&self.overlays_root))?;
-            CloneStrategy::RecursiveCopy
+            clone_dir_entries_cow(&parent_dir, &child_dir, &self.overlays_root)?
         };
 
         let canon_child = fs::canonicalize(&child_dir)?;
@@ -155,8 +175,17 @@ impl OverlayManager {
                 "cannot remove 'main' workspace overlay".to_owned(),
             ));
         }
-        let Some(dir) = self.timelines.remove(timeline) else {
-            return Ok(false);
+        validate_timeline_segment(timeline)?;
+        let dir = match self.timelines.remove(timeline) {
+            Some(dir) => dir,
+            None => {
+                let candidate = self.overlays_root.join(timeline);
+                if candidate.starts_with(&self.overlays_root) && candidate.exists() {
+                    fs::remove_dir_all(&candidate)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
         };
         if dir.starts_with(&self.overlays_root) && dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -230,7 +259,7 @@ impl OverlayManager {
             });
         }
 
-        if normal_components[0] == ".basis" {
+        if is_basis_metadata_segment(&normal_components[0]) {
             return Err(HostError::PathEscape {
                 path: rel_path.to_owned(),
                 reason: "direct access to '.basis' kernel metadata directory is forbidden"
@@ -286,6 +315,16 @@ impl OverlayManager {
                     path: rel_path.to_owned(),
                     reason: "failed to strip overlay root prefix".to_owned(),
                 })?;
+
+        if let Some(Component::Normal(first)) = rel_after_root.components().next() {
+            if is_basis_metadata_segment(first) {
+                return Err(HostError::PathEscape {
+                    path: rel_path.to_owned(),
+                    reason: "resolved path enters forbidden '.basis' kernel metadata directory"
+                        .to_owned(),
+                });
+            }
+        }
 
         let relative_posix = path_to_posix(rel_after_root)?;
 
@@ -532,6 +571,65 @@ fn path_to_posix(rel: &Path) -> Result<String, HostError> {
     Ok(parts.join("/"))
 }
 
+fn is_basis_metadata_segment(seg: &std::ffi::OsStr) -> bool {
+    seg.to_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case(".basis"))
+}
+
+fn clone_dir_entries_cow(
+    src: &Path,
+    dst: &Path,
+    overlays_root: &Path,
+) -> Result<CloneStrategy, HostError> {
+    fs::create_dir_all(dst)?;
+    let mut used_strategy = CloneStrategy::RecursiveCopy;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        if src_path == overlays_root || is_basis_metadata_segment(&name) {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        } else if ft.is_dir() {
+            if !dst_path.starts_with(&src_path) {
+                let s = clone_tree_cow(&src_path, &dst_path, overlays_root)?;
+                if !matches!(s, CloneStrategy::RecursiveCopy) {
+                    used_strategy = s;
+                }
+            } else {
+                copy_dir_recursive(&src_path, &dst_path, Some(overlays_root))?;
+            }
+        } else if ft.is_file() {
+            #[cfg(target_os = "macos")]
+            {
+                if try_macos_clonefile(&src_path, &dst_path) {
+                    used_strategy = CloneStrategy::ApfsClonefile;
+                } else {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(used_strategy)
+}
+
 fn clone_tree_cow(
     src: &Path,
     dst: &Path,
@@ -738,7 +836,7 @@ fn copy_dir_recursive(
             }
         }
         // Skip `.basis` metadata directory if cloning from a repo root.
-        if entry.file_name() == ".basis" {
+        if is_basis_metadata_segment(&entry.file_name()) {
             continue;
         }
         let dst_path = dst.join(entry.file_name());

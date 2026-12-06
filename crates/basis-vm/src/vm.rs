@@ -26,6 +26,8 @@ pub struct TurnOutcome {
     pub pinned_lenses: Vec<CellId>,
     /// Cell IDs pinned ephemerally (auto-unpin after 1 turn unless promoted).
     pub ephemeral_pins: Vec<CellId>,
+    /// Cell IDs explicitly unpinned via `query({ unpin = ... })`.
+    pub unpinned_lenses: Vec<CellId>,
     /// Conversational prose emitted via `reply(text)`.
     pub replies: Vec<String>,
     /// Final result cell if the script called `done(summary)` to terminate the loop.
@@ -105,6 +107,14 @@ impl BasisVm {
                 VmError::InstructionLimitExceeded {
                     limit: self.config.max_interrupts,
                 },
+                turn_ctx.syscalls,
+            ));
+        }
+
+        // Human approval gates cannot be bypassed or swallowed via `pcall(act, ...)`.
+        if let Some((action, args)) = turn_ctx.pending_approval {
+            return Err((
+                VmError::ApprovalRequired { action, args },
                 turn_ctx.syscalls,
             ));
         }

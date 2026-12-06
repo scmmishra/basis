@@ -68,6 +68,7 @@ pub struct BasisStore {
     db: MetadataDb,
     active: ActiveState,
     read_set: BTreeSet<CellId>,
+    ephemeral_mode: bool,
 }
 
 impl BasisStore {
@@ -124,6 +125,7 @@ impl BasisStore {
             db,
             active,
             read_set: BTreeSet::new(),
+            ephemeral_mode: false,
         })
     }
 
@@ -480,15 +482,32 @@ impl BasisStore {
         Ok(child_timeline)
     }
 
+    /// Enables or disables ephemeral checkout mode (used by `--readonly` sessions so
+    /// guest `checkout()` syscalls never overwrite the persisted active timeline in `meta.redb`).
+    pub fn set_ephemeral_mode(&mut self, ephemeral: bool) {
+        self.ephemeral_mode = ephemeral;
+    }
+
+    /// Returns `true` when `checkout()` is restricted to in-memory ephemeral switches.
+    #[must_use]
+    pub const fn is_ephemeral_mode(&self) -> bool {
+        self.ephemeral_mode
+    }
+
     /// Switches the active timeline to `name`, loading its hot graph into RAM
     /// and resetting the turn-scoped read set to prevent cross-timeline leaks.
+    ///
+    /// When [`BasisStore::set_ephemeral_mode`] is enabled, the persisted active-timeline
+    /// pointer in `meta.redb` is left untouched.
     pub fn checkout(&mut self, name: &str) -> Result<&Timeline, StoreError> {
         if self.active.timeline.name() == name {
             return Ok(&self.active.timeline);
         }
 
         let next_active = load_active_state(&self.db, name)?;
-        self.db.set_active_timeline_name(name)?;
+        if !self.ephemeral_mode {
+            self.db.set_active_timeline_name(name)?;
+        }
         self.active = next_active;
         self.read_set.clear();
         Ok(&self.active.timeline)
@@ -539,6 +558,23 @@ impl BasisStore {
 
         if self.active.timeline.name() == DEFAULT_ROOT_TIMELINE {
             self.active.timeline = refreshed;
+        }
+        Ok(())
+    }
+
+    /// Resets the root (`"main"`) timeline's [`Budget`] to a fresh session budget while
+    /// preserving its cells, capabilities, and audit history.
+    pub fn reset_root_budget(&mut self, budget: Budget) -> Result<(), StoreError> {
+        let Some(mut root_record) = self.db.get_timeline(DEFAULT_ROOT_TIMELINE)? else {
+            return Err(StoreError::TimelineNotFound(
+                DEFAULT_ROOT_TIMELINE.to_owned(),
+            ));
+        };
+        *root_record.timeline.budget_mut() = budget;
+        self.db.commit(&[], &[&root_record])?;
+
+        if self.active.timeline.name() == DEFAULT_ROOT_TIMELINE {
+            *self.active.timeline.budget_mut() = budget;
         }
         Ok(())
     }

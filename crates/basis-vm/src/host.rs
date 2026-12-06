@@ -59,6 +59,12 @@ pub trait ActionHandler {
     fn on_timeline_drop(&mut self, _timeline: &str) -> Result<(), VmError> {
         Ok(())
     }
+
+    /// Lifecycle hook invoked after `merge(child)` merges `child` into `target`, allowing
+    /// the host to apply the child's workspace overlay patch onto `target`.
+    fn on_timeline_merge(&mut self, _child: &str, _target: &str) -> Result<(), VmError> {
+        Ok(())
+    }
 }
 
 /// Request passed from the `verify(oracle, opts)` syscall to the host [`OracleHandler`].
@@ -97,7 +103,9 @@ pub trait OracleHandler {
 pub struct SpawnRequest {
     pub name: String,
     pub capabilities: CapabilitySet,
-    pub budget: BudgetLimits,
+    /// Optional explicit sub-budget requested by the guest script.
+    /// When `None`, the host spawner allocates from its live remaining parent budget.
+    pub budget: Option<BudgetLimits>,
     pub prompt: Option<String>,
     pub model: Option<String>,
 }

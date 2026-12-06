@@ -20,7 +20,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
 - `get(id) -> Cell` (tracked read: adds `id` to turn read set)
 - `peek(key_or_id) -> Cell | nil` (untracked reference read: does NOT add to read set)
 - `put(key, val [, { deps = { id1, ... } }]) -> Cell` (explicit `deps` overrides automatic read-set tracking)
-- `query(filter) -> Cell[]` — filter fields: `ancestors_of`, `descendants_of`, `provenance`, `stale_frontier`, `key_prefix`, `text_contains`, `pin`, `ephemeral`, `capabilities` (e.g. `query({ provenance = "Stale", key_prefix = "claim:" })`, `query({ capabilities = "github.*" })`, `query({ pin = { id }, ephemeral = true })`)
+- `query(filter) -> Cell[]` — filter fields: `ancestors_of`, `descendants_of`, `provenance`, `stale_frontier`, `key_prefix`, `text_contains`, `pin`, `unpin`, `ephemeral`, `capabilities` (e.g. `query({ provenance = "Stale", key_prefix = "claim:" })`, `query({ capabilities = "github.*" })`, `query({ pin = { id }, ephemeral = true })`, `query({ unpin = { id } })`)
 - `fork(name)` / `checkout(name)` / `merge(branch [, { targets = { ... } }])` / `drop_timeline(name, reason)`
 - `act(action, args) -> Cell` (`read_file`, `write_file`, `edit_file`, `shell`, or configured/MCP actions)
 - `verify(oracle, opts) -> { passed, summary, promoted_cell }` (pass `{ target = cell.id }` or `{ promotes = cell.id }` to promote)
@@ -408,7 +408,7 @@ fn format_overflow_manifest(
         "## OVERFLOW MANIFEST (Pinned lenses exceed viewport budget: {total_tokens} > {budget_tokens} tokens)"
     );
     out.push_str(
-        "Pinned cell contents were NOT truncated or summarized. Unpin cells before continuing.\n\n",
+        "Pinned cell contents were NOT truncated or summarized. Unpin cells via `query({ unpin = { id1, ... } })` before continuing.\n\n",
     );
     out.push_str("| Key | CellId | Provenance | Tokens | Age (turns) |\n");
     out.push_str("| --- | --- | --- | ---: | ---: |\n");

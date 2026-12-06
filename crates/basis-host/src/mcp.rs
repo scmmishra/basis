@@ -50,6 +50,7 @@ impl McpClient {
         };
 
         let mut cmd = Command::new(program);
+        crate::process::apply_safe_child_env(&mut cmd);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

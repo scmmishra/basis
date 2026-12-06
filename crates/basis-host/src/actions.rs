@@ -45,7 +45,7 @@ pub struct HostActionDriver {
     sandbox_mode: ShellSandboxMode,
     mcp: Arc<Mutex<McpManager>>,
     mutations: Vec<FileMutation>,
-    pre_approved_actions: BTreeSet<String>,
+    pre_approved_calls: Vec<(String, Option<serde_json::Value>)>,
 }
 
 impl HostActionDriver {
@@ -78,14 +78,19 @@ impl HostActionDriver {
             sandbox_mode,
             mcp,
             mutations: Vec::new(),
-            pre_approved_actions: BTreeSet::new(),
+            pre_approved_calls: Vec::new(),
         }
     }
 
-    /// Grants one-time human approval for the next execution of `action` (used when
-    /// resuming after [`HostError::ApprovalRequired`]).
+    /// Grants one-time human approval for the next execution of `action` (any arguments).
     pub fn approve_once(&mut self, action: impl Into<String>) {
-        self.pre_approved_actions.insert(action.into());
+        self.pre_approved_calls.push((action.into(), None));
+    }
+
+    /// Grants one-time human approval strictly bound to `(action, args)` so approving
+    /// one call never authorizes a different call or mutated arguments.
+    pub fn approve_once_call(&mut self, action: impl Into<String>, args: serde_json::Value) {
+        self.pre_approved_calls.push((action.into(), Some(args)));
     }
 
     /// Updates the active timeline name targeted by subsequent file/shell actions.
@@ -120,7 +125,16 @@ impl HostActionDriver {
         match self.config.approval_for(&request.action) {
             ApprovalPolicy::Auto => {}
             ApprovalPolicy::Human => {
-                if !self.pre_approved_actions.remove(&request.action) {
+                let matched_idx = self.pre_approved_calls.iter().position(|(act, expected)| {
+                    act == &request.action
+                        && match expected {
+                            Some(exp_args) => exp_args == &request.args,
+                            None => true,
+                        }
+                });
+                if let Some(idx) = matched_idx {
+                    self.pre_approved_calls.remove(idx);
+                } else {
                     return Err(HostError::ApprovalRequired {
                         action: request.action.clone(),
                         args: request.args.clone(),
@@ -611,6 +625,23 @@ impl ActionHandler for HostActionDriver {
         let _ = mgr
             .remove_overlay(timeline)
             .map_err(|e| e.into_vm_error("drop_timeline"))?;
+        Ok(())
+    }
+
+    fn on_timeline_merge(&mut self, child: &str, target: &str) -> Result<(), VmError> {
+        let mgr = self.overlays.lock().map_err(|_| VmError::HostError {
+            syscall: "merge".to_owned(),
+            detail: "overlay manager mutex poisoned".to_owned(),
+        })?;
+        let (Ok(child_dir), Ok(target_dir)) = (mgr.overlay_dir(child), mgr.overlay_dir(target))
+        else {
+            return Ok(());
+        };
+        if child_dir.join(".git").exists() && target_dir.join(".git").exists() {
+            let _ = mgr
+                .merge_overlay_patch(child, target)
+                .map_err(|e| e.into_vm_error("merge"))?;
+        }
         Ok(())
     }
 }

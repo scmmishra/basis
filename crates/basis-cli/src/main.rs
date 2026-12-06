@@ -160,16 +160,21 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     let mut runtime = BasisRuntime::open(runtime_cfg, root_timeline, Arc::new(client))
         .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
 
-    // Refresh `main` root capabilities from current `basis.toml` so newly added actions,
-    // oracles, and MCP tools take effect without deleting `.basis/`.
-    if !readonly {
+    // Start each interactive CLI session on a fresh per-session budget while preserving
+    // cells, audit history, and updated `basis.toml` capabilities.
+    if readonly {
+        runtime.store_mut().set_ephemeral_mode(true);
+        runtime
+            .checkout_root(Some(default_session_budget()))
+            .map_err(|e| format!("failed to prepare readonly session on main: {e}"))?;
+    } else {
         runtime
             .store_mut()
             .update_root_capabilities(default_interactive_capabilities(&config))
             .map_err(|e| format!("failed to refresh root capabilities from basis.toml: {e}"))?;
-        if runtime.store().active_timeline().name() != "main" {
-            let _ = runtime.store_mut().checkout("main");
-        }
+        runtime
+            .checkout_root(Some(default_session_budget()))
+            .map_err(|e| format!("failed to checkout main timeline: {e}"))?;
     }
 
     if readonly {

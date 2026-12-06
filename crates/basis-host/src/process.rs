@@ -26,6 +26,16 @@ const SAFE_CHILD_ENV_ALLOWLIST: &[&str] = &[
     "CARGO_HOME",
 ];
 
+/// Scrubs a child subprocess's inherited environment and forwards only [`SAFE_CHILD_ENV_ALLOWLIST`].
+pub(crate) fn apply_safe_child_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for &key in SAFE_CHILD_ENV_ALLOWLIST {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+}
+
 /// Controls OS-level sandboxing for `shell` and scoped command execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShellSandboxMode {
@@ -68,12 +78,7 @@ pub(crate) fn run_command_bounded(
         c
     };
 
-    cmd.env_clear();
-    for &key in SAFE_CHILD_ENV_ALLOWLIST {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
+    apply_safe_child_env(&mut cmd);
 
     cmd.current_dir(overlay_dir)
         .stdin(Stdio::null())
@@ -224,8 +229,19 @@ fn build_sandboxed_command(
                 .args(["--proc", "/proc"])
                 .arg("--bind")
                 .arg(overlay_dir)
-                .arg(overlay_dir)
-                .arg("--unshare-net")
+                .arg(overlay_dir);
+
+            let basis_dir = overlay_dir.join(".basis");
+            if basis_dir.exists() {
+                cmd.arg("--ro-bind").arg(&basis_dir).arg(&basis_dir);
+            }
+            for cred_dir in host_credential_dirs() {
+                if cred_dir.exists() {
+                    cmd.arg("--tmpfs").arg(&cred_dir);
+                }
+            }
+
+            cmd.arg("--unshare-net")
                 .arg("--chdir")
                 .arg(overlay_dir)
                 .arg("--")
@@ -290,7 +306,7 @@ fn escape_seatbelt_path(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn host_credential_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(dir) = std::env::var_os("ANTHROPIC_CONFIG_DIR") {
