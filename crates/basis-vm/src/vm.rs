@@ -1,0 +1,117 @@
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+
+use basis_core::{Cell, CellId};
+use basis_store::BasisStore;
+use serde::{Deserialize, Serialize};
+
+use crate::host::HostCallbacks;
+use crate::sandbox::{arm_sandbox, create_stripped_luau, is_memory_error, VmConfig};
+use crate::syscalls::{bind_syscalls, TurnContext};
+use crate::VmError;
+
+/// Audit record of a single kernel syscall invoked during a Luau turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyscallRecord {
+    pub name: String,
+    pub detail: String,
+}
+
+/// Structured result of executing a single sandboxed Luau guest turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOutcome {
+    /// Ordered trace of kernel syscalls executed during the turn.
+    pub syscalls: Vec<SyscallRecord>,
+    /// Cell IDs pinned to the Viewport lenses via `query({ pin = ... })`.
+    pub pinned_lenses: Vec<CellId>,
+    /// Conversational prose emitted via `reply(text)`.
+    pub replies: Vec<String>,
+    /// Final result cell if the script called `done(summary)` to terminate the loop.
+    pub done_cell: Option<Cell>,
+}
+
+/// Sandboxed Luau VM runner for the Basis cognitive kernel.
+///
+/// Each [`BasisVm::eval_turn`] call resets the Truth Engine's turn-scoped read set,
+/// boots a fresh disposable Luau sandbox with hard memory and interrupt ceilings,
+/// binds the kernel syscall API, and returns a structured [`TurnOutcome`].
+#[derive(Debug, Clone, Default)]
+pub struct BasisVm {
+    config: VmConfig,
+}
+
+impl BasisVm {
+    /// Creates a new [`BasisVm`] with the supplied resource limits.
+    #[must_use]
+    pub const fn new(config: VmConfig) -> Self {
+        Self { config }
+    }
+
+    /// Returns the configured [`VmConfig`].
+    #[must_use]
+    pub const fn config(&self) -> VmConfig {
+        self.config
+    }
+
+    /// Evaluates one guest Luau script turn against `store` and `host`.
+    ///
+    /// Always calls `store.reset_read_set()` prior to script execution.
+    pub fn eval_turn(
+        &self,
+        script: &str,
+        store: &mut BasisStore,
+        host: &mut HostCallbacks<'_>,
+    ) -> Result<TurnOutcome, VmError> {
+        store.reset_read_set();
+
+        let lua = create_stripped_luau()?;
+        let ctx = RefCell::new(TurnContext::new(store, host));
+
+        let mut tripped_flag = None;
+        let exec_result = lua.scope(|scope| {
+            bind_syscalls(&lua, scope, &ctx)
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+
+            let tripped = arm_sandbox(&lua, self.config)
+                .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
+            tripped_flag = Some(tripped);
+
+            lua.load(script).set_name("guest_turn").exec()
+        });
+
+        let mut turn_ctx = ctx.into_inner();
+
+        // Interrupt ceiling cannot be bypassed via `pcall`.
+        if tripped_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(VmError::InstructionLimitExceeded {
+                limit: self.config.max_interrupts,
+            });
+        }
+
+        // `done(summary)` halts execution cleanly via its internal sentinel.
+        if turn_ctx.done_signaled {
+            return Ok(turn_ctx.into_outcome());
+        }
+
+        match exec_result {
+            Ok(()) => Ok(turn_ctx.into_outcome()),
+            Err(err) => {
+                if is_memory_error(&err) {
+                    return Err(VmError::MemoryLimitExceeded {
+                        limit_bytes: self.config.memory_limit_bytes,
+                    });
+                }
+                if let Some(vm_err) = turn_ctx.last_error.take() {
+                    return Err(vm_err);
+                }
+                match err {
+                    mlua::Error::SyntaxError { message, .. } => Err(VmError::SyntaxError(message)),
+                    other => Err(VmError::RuntimeError(other.to_string())),
+                }
+            }
+        }
+    }
+}

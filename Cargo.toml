@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/basis-core", "crates/basis-store"]
+members = ["crates/basis-core", "crates/basis-store", "crates/basis-vm"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 blake3 = "1.8"
+mlua = { version = "0.10", features = ["luau", "serialize"] }
 redb = "2.6"
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"

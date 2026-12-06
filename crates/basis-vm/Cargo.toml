@@ -1,0 +1,17 @@
+[package]
+name = "basis-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed Luau guest VM and kernel syscall bindings for the Basis cognitive kernel"
+
+[dependencies]
+basis-core = { path = "../basis-core" }
+basis-store = { path = "../basis-store" }
+mlua.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

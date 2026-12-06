@@ -139,6 +139,28 @@ impl CapabilitySet {
 
         Ok(requested.clone())
     }
+
+    /// Returns `true` if `verb` is permitted by `self.act_verbs`.
+    #[must_use]
+    pub fn allows_act_verb(&self, verb: &str) -> bool {
+        if validate_scoped_name(verb, CapabilityKind::ActVerb).is_err() {
+            return false;
+        }
+        self.act_verbs
+            .iter()
+            .any(|allowed| scoped_name_covers(allowed, verb))
+    }
+
+    /// Returns `true` if `oracle` is permitted by `self.oracles`.
+    #[must_use]
+    pub fn allows_oracle(&self, oracle: &str) -> bool {
+        if validate_scoped_name(oracle, CapabilityKind::Oracle).is_err() {
+            return false;
+        }
+        self.oracles
+            .iter()
+            .any(|allowed| scoped_name_covers(allowed, oracle))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
