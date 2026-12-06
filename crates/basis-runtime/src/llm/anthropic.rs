@@ -1,19 +1,32 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::llm::{LlmClient, LlmResponse, TokenUsage};
 use crate::viewport::RenderedViewport;
 use crate::RuntimeError;
 
-/// Default Anthropic Messages API endpoint.
-pub const ANTHROPIC_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+/// Default Anthropic API origin.
+pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// Anthropic Messages API path.
+pub const ANTHROPIC_MESSAGES_PATH: &str = "/v1/messages";
+/// Anthropic OAuth token refresh path.
+pub const ANTHROPIC_OAUTH_TOKEN_PATH: &str = "/v1/oauth/token";
 /// Required Anthropic Messages API version header.
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
-/// Environment variable holding the Anthropic API key.
-pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+/// Required `anthropic-beta` header for `ant auth login` OAuth bearer tokens.
+pub const OAUTH_API_BETA_HEADER: &str = "oauth-2025-04-20";
+
+const CREDENTIALS_FILE_VERSION: &str = "1.0";
+const MANDATORY_REFRESH_THRESHOLD_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize)]
 struct CacheControl {
@@ -68,54 +81,223 @@ struct ResponseContentBlock {
     text: Option<String>,
 }
 
-/// Slim direct HTTP client for the Anthropic Messages API with explicit
-/// prompt-caching breakpoints (`cache_control: { "type": "ephemeral" }`).
+#[derive(Debug, Deserialize)]
+struct AntProfileConfig {
+    authentication: AntAuthentication,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AntAuthentication {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    credentials_path: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AntCredentialsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    access_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct RefreshTokenRequest<'a> {
+    grant_type: &'static str,
+    refresh_token: &'a str,
+    client_id: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefreshTokenResponse {
+    access_token: String,
+    expires_in: u64,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+/// Slim direct HTTP client for the Anthropic Messages API authenticated via
+/// `ant auth login` (`user_oauth`) profiles, with explicit prompt-caching
+/// breakpoints (`cache_control: { "type": "ephemeral" }`).
 #[derive(Debug, Clone)]
 pub struct AnthropicClient {
     http: Client,
-    api_key: String,
-    endpoint_url: String,
+    profile_name: String,
+    credentials_path: PathBuf,
+    client_id: Option<String>,
+    workspace_id: Option<String>,
+    base_url: String,
     model: String,
     max_tokens: u32,
 }
 
 impl AnthropicClient {
-    /// Constructs a client reading `ANTHROPIC_API_KEY` from the environment.
-    pub fn from_env(model: impl Into<String>, max_tokens: u32) -> Result<Self, RuntimeError> {
-        let api_key = std::env::var(ANTHROPIC_API_KEY_ENV)
-            .map_err(|_| RuntimeError::MissingEnvVar(ANTHROPIC_API_KEY_ENV.to_owned()))?;
-        if api_key.trim().is_empty() {
-            return Err(RuntimeError::MissingEnvVar(
-                ANTHROPIC_API_KEY_ENV.to_owned(),
-            ));
+    /// Resolves the active `ant auth login` profile from the standard Anthropic
+    /// config directory (`$ANTHROPIC_CONFIG_DIR` → `$XDG_CONFIG_HOME/anthropic` →
+    /// `$HOME/.config/anthropic`).
+    pub fn from_ant_profile(
+        model: impl Into<String>,
+        max_tokens: u32,
+    ) -> Result<Self, RuntimeError> {
+        let config_dir = resolve_config_dir()?;
+        let profile_override = read_nonempty_env("ANTHROPIC_PROFILE");
+        let base_url_override = read_nonempty_env("ANTHROPIC_BASE_URL");
+        let workspace_override = read_nonempty_env("ANTHROPIC_WORKSPACE_ID");
+        Self::load_from_config_dir(
+            &config_dir,
+            profile_override.as_deref(),
+            base_url_override.as_deref(),
+            workspace_override.as_deref(),
+            model,
+            max_tokens,
+        )
+    }
+
+    /// Loads an `ant auth login` profile from an explicit config directory.
+    /// Primarily useful for deterministic tests against a local mock HTTP server.
+    pub fn from_ant_config_dir(
+        config_dir: impl AsRef<Path>,
+        profile_override: Option<&str>,
+        base_url_override: Option<&str>,
+        model: impl Into<String>,
+        max_tokens: u32,
+    ) -> Result<Self, RuntimeError> {
+        Self::load_from_config_dir(
+            config_dir.as_ref(),
+            profile_override,
+            base_url_override,
+            None,
+            model,
+            max_tokens,
+        )
+    }
+
+    fn load_from_config_dir(
+        config_dir: &Path,
+        profile_override: Option<&str>,
+        base_url_override: Option<&str>,
+        workspace_override: Option<&str>,
+        model: impl Into<String>,
+        max_tokens: u32,
+    ) -> Result<Self, RuntimeError> {
+        let explicit_profile = profile_override.is_some();
+        let profile_name = match profile_override {
+            Some(name) => name.to_owned(),
+            None => read_active_profile_name(config_dir)?,
+        };
+        validate_profile_name(&profile_name)?;
+
+        let profile_cfg_path = config_dir
+            .join("configs")
+            .join(format!("{profile_name}.json"));
+
+        let profile_cfg = if profile_cfg_path.is_file() {
+            let raw = fs::read_to_string(&profile_cfg_path).map_err(|e| {
+                RuntimeError::Auth(format!(
+                    "failed to read ant profile config '{}': {e}",
+                    profile_cfg_path.display()
+                ))
+            })?;
+            let parsed: AntProfileConfig = serde_json::from_str(&raw).map_err(|e| {
+                RuntimeError::Auth(format!(
+                    "failed to parse ant profile config '{}': {e}",
+                    profile_cfg_path.display()
+                ))
+            })?;
+            if parsed.authentication.kind != "user_oauth" {
+                return Err(RuntimeError::Auth(format!(
+                    "unsupported ant profile authentication type '{}' in '{}' (expected 'user_oauth')",
+                    parsed.authentication.kind,
+                    profile_cfg_path.display()
+                )));
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+
+        let credentials_path = profile_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.authentication.credentials_path.as_deref())
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                config_dir
+                    .join("credentials")
+                    .join(format!("{profile_name}.json"))
+            });
+
+        if !credentials_path.is_file() {
+            if explicit_profile {
+                return Err(RuntimeError::Auth(format!(
+                    "ant profile '{profile_name}' not found at '{}' (run `ant auth login` or unset ANTHROPIC_PROFILE)",
+                    credentials_path.display()
+                )));
+            }
+            return Err(RuntimeError::Auth(format!(
+                "no `ant auth login` credentials found at '{}'; run `ant auth login` first",
+                credentials_path.display()
+            )));
         }
-        Self::new(api_key, model, max_tokens)
-    }
 
-    /// Constructs a client targeting the default Anthropic Messages API URL.
-    pub fn new(
-        api_key: impl Into<String>,
-        model: impl Into<String>,
-        max_tokens: u32,
-    ) -> Result<Self, RuntimeError> {
-        Self::with_endpoint(api_key, ANTHROPIC_MESSAGES_URL, model, max_tokens)
-    }
+        // Fail fast if credentials file is unreadable or malformed JSON.
+        let _ = read_credentials_file(&credentials_path)?;
 
-    /// Constructs a client targeting a custom endpoint URL (e.g. a local mock HTTP server).
-    pub fn with_endpoint(
-        api_key: impl Into<String>,
-        endpoint_url: impl Into<String>,
-        model: impl Into<String>,
-        max_tokens: u32,
-    ) -> Result<Self, RuntimeError> {
+        let client_id = profile_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.authentication.client_id.clone())
+            .filter(|s| !s.trim().is_empty());
+
+        let workspace_id = profile_cfg
+            .as_ref()
+            .and_then(|cfg| cfg.workspace_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| workspace_override.map(ToOwned::to_owned));
+
+        // Base URL precedence: explicit override > profile config > default API origin.
+        let base_url = base_url_override
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                profile_cfg
+                    .as_ref()
+                    .and_then(|cfg| cfg.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| ANTHROPIC_DEFAULT_BASE_URL.to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+
         let http = Client::builder().build()?;
         Ok(Self {
             http,
-            api_key: api_key.into(),
-            endpoint_url: endpoint_url.into(),
+            profile_name,
+            credentials_path,
+            client_id,
+            workspace_id,
+            base_url,
             model: model.into(),
             max_tokens,
         })
+    }
+
+    /// Returns the active `ant` profile name loaded by this client.
+    #[must_use]
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
     }
 
     /// Builds the Anthropic Messages JSON request body with explicit `cache_control`
@@ -147,6 +329,98 @@ impl AnthropicClient {
             }],
         }
     }
+
+    async fn resolve_access_token(&self, force_refresh: bool) -> Result<String, RuntimeError> {
+        let creds = read_credentials_file(&self.credentials_path)?;
+        let now = unix_now_secs()?;
+
+        let is_fresh = match creds.expires_at {
+            None => true,
+            Some(expires_at) => now < expires_at.saturating_sub(MANDATORY_REFRESH_THRESHOLD_SECS),
+        };
+
+        if !force_refresh && is_fresh {
+            return Ok(creds.access_token);
+        }
+
+        let Some(client_id) = self.client_id.as_deref() else {
+            return Err(RuntimeError::Auth(format!(
+                "OAuth token at '{}' has expired and profile has no client_id for refresh; run `ant auth login` again",
+                self.credentials_path.display()
+            )));
+        };
+        let Some(refresh_token) = creds.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err(RuntimeError::Auth(format!(
+                "OAuth token at '{}' has expired and has no refresh_token; run `ant auth login` again",
+                self.credentials_path.display()
+            )));
+        };
+
+        let token_url = format!("{}{}", self.base_url, ANTHROPIC_OAUTH_TOKEN_PATH);
+        let resp = self
+            .http
+            .post(&token_url)
+            .header("anthropic-beta", OAUTH_API_BETA_HEADER)
+            .json(&RefreshTokenRequest {
+                grant_type: "refresh_token",
+                refresh_token,
+                client_id,
+            })
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(RuntimeError::Auth(format!(
+                "OAuth token refresh failed (HTTP {}): {err_body}",
+                status.as_u16()
+            )));
+        }
+
+        let refreshed: RefreshTokenResponse = resp.json().await?;
+        if refreshed.access_token.trim().is_empty() {
+            return Err(RuntimeError::Auth(
+                "OAuth token refresh returned empty access_token".to_owned(),
+            ));
+        }
+
+        let new_expires_at = unix_now_secs()?.saturating_add(refreshed.expires_in);
+        let updated = AntCredentialsFile {
+            version: Some(CREDENTIALS_FILE_VERSION.to_owned()),
+            kind: Some("oauth_token".to_owned()),
+            access_token: refreshed.access_token.clone(),
+            expires_at: Some(new_expires_at),
+            refresh_token: refreshed
+                .refresh_token
+                .filter(|s| !s.trim().is_empty())
+                .or(creds.refresh_token),
+            extra: creds.extra,
+        };
+        write_credentials_file_atomic(&self.credentials_path, &updated)?;
+
+        Ok(refreshed.access_token)
+    }
+
+    async fn send_messages_request(
+        &self,
+        body: &MessagesRequest,
+        access_token: &str,
+    ) -> Result<reqwest::Response, RuntimeError> {
+        let messages_url = format!("{}{}", self.base_url, ANTHROPIC_MESSAGES_PATH);
+        let mut req = self
+            .http
+            .post(&messages_url)
+            .header("authorization", format!("Bearer {access_token}"))
+            .header("anthropic-version", ANTHROPIC_API_VERSION)
+            .header("anthropic-beta", OAUTH_API_BETA_HEADER);
+
+        if let Some(workspace_id) = self.workspace_id.as_deref() {
+            req = req.header("anthropic-workspace-id", workspace_id);
+        }
+
+        Ok(req.json(body).send().await?)
+    }
 }
 
 impl LlmClient for AnthropicClient {
@@ -161,14 +435,15 @@ impl LlmClient for AnthropicClient {
         Box::pin(async move {
             let body = self.build_request_body(viewport);
 
-            let resp = self
-                .http
-                .post(&self.endpoint_url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_API_VERSION)
-                .json(&body)
-                .send()
-                .await?;
+            let token = self.resolve_access_token(false).await?;
+            let mut resp = self.send_messages_request(&body, &token).await?;
+
+            // Retry once with a forced refresh on 401 when refresh is configured.
+            if resp.status().as_u16() == 401 && self.client_id.is_some() {
+                if let Ok(fresh_token) = self.resolve_access_token(true).await {
+                    resp = self.send_messages_request(&body, &fresh_token).await?;
+                }
+            }
 
             let status = resp.status();
             if !status.is_success() {
@@ -201,4 +476,139 @@ impl LlmClient for AnthropicClient {
             })
         })
     }
+}
+
+fn read_nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_config_dir() -> Result<PathBuf, RuntimeError> {
+    if let Some(dir) = read_nonempty_env("ANTHROPIC_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(xdg) = read_nonempty_env("XDG_CONFIG_HOME") {
+        return Ok(PathBuf::from(xdg).join("anthropic"));
+    }
+    if let Some(home) = read_nonempty_env("HOME") {
+        return Ok(PathBuf::from(home).join(".config").join("anthropic"));
+    }
+    Err(RuntimeError::Auth(
+        "could not resolve Anthropic config directory (set ANTHROPIC_CONFIG_DIR or HOME)"
+            .to_owned(),
+    ))
+}
+
+fn read_active_profile_name(config_dir: &Path) -> Result<String, RuntimeError> {
+    let active_file = config_dir.join("active_config");
+    match fs::read_to_string(&active_file) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok("default".to_owned())
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok("default".to_owned()),
+        Err(err) => Err(RuntimeError::Auth(format!(
+            "failed to read '{}': {err}",
+            active_file.display()
+        ))),
+    }
+}
+
+fn validate_profile_name(name: &str) -> Result<(), RuntimeError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(RuntimeError::Auth(format!(
+            "invalid ant profile name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+fn read_credentials_file(path: &Path) -> Result<AntCredentialsFile, RuntimeError> {
+    let raw = fs::read_to_string(path).map_err(|e| {
+        RuntimeError::Auth(format!(
+            "failed to read ant credentials '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let creds: AntCredentialsFile = serde_json::from_str(&raw).map_err(|e| {
+        RuntimeError::Auth(format!(
+            "failed to parse ant credentials '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if let Some(kind) = creds.kind.as_deref() {
+        if kind != "oauth_token" {
+            return Err(RuntimeError::Auth(format!(
+                "unsupported credentials type '{kind}' in '{}' (expected 'oauth_token')",
+                path.display()
+            )));
+        }
+    }
+    if creds.access_token.trim().is_empty() {
+        return Err(RuntimeError::Auth(format!(
+            "credentials file '{}' has empty access_token; run `ant auth login`",
+            path.display()
+        )));
+    }
+    Ok(creds)
+}
+
+fn write_credentials_file_atomic(
+    path: &Path,
+    creds: &AntCredentialsFile,
+) -> Result<(), RuntimeError> {
+    let parent = path.parent().ok_or_else(|| {
+        RuntimeError::Auth(format!(
+            "credentials path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+
+    let serialized = serde_json::to_vec_pretty(creds)?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("credentials"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&serialized)?;
+        file.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn unix_now_secs() -> Result<u64, RuntimeError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| RuntimeError::Auth(format!("system clock before UNIX epoch: {e}")))
 }

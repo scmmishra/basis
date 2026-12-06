@@ -34,19 +34,24 @@ impl TokenUsage {
     /// Estimates cost in whole USD cents (ceiling rounded when non-zero) for Claude models.
     #[must_use]
     pub fn estimate_usd_cents(&self, model: &str) -> u64 {
-        // Pricing in micro-dollars per token (1e-6 USD / token = $1 / 1M tokens):
-        // - Opus:   $15 / $75 / $18.75 / $1.50 per MTok -> (1500, 7500, 1875, 150) hundredths of micro-dollars
-        // - Haiku:  $0.80 / $4 / $1 / $0.08 per MTok    -> (80, 400, 100, 8)
-        // - Sonnet: $3 / $15 / $3.75 / $0.30 per MTok   -> (300, 1500, 375, 30)
-        // Unit: 1e-8 USD per token; 1 cent = 1e6 units (0.01 USD / 1e-8 USD = 1_000_000).
+        // Pricing in 1e-8 USD per token (100 units = $1 / 1M tokens; 1 cent = 1_000_000 units):
+        // - Fable 5.1:  $10 / $50 / $12.50 / $0.25 per MTok -> (1000, 5000, 1250, 25)
+        // - Opus 5.5:   $4 / $20 / $5.00 / $0.20 per MTok   -> (400, 2000, 500, 20)
+        // - Opus 5:     $5 / $25 / $6.25 / $0.50 per MTok   -> (500, 2500, 625, 50)
+        // - Sonnet 5.5: $2 / $10 / $2.50 / $0.10 per MTok   -> (200, 1000, 250, 10)
+        // - Haiku 5.5:  $0.10 / $0.50 / $0.125 / $0.01/MTok -> (10, 50, 13, 1)
         let lower = model.to_ascii_lowercase();
         let (in_rate, out_rate, cache_w_rate, cache_r_rate): (u128, u128, u128, u128) =
-            if lower.contains("opus") {
-                (1500, 7500, 1875, 150)
+            if lower.contains("fable") {
+                (1000, 5000, 1250, 25)
+            } else if lower.contains("opus-5-5") {
+                (400, 2000, 500, 20)
+            } else if lower.contains("opus") {
+                (500, 2500, 625, 50)
             } else if lower.contains("haiku") {
-                (80, 400, 100, 8)
+                (10, 50, 13, 1)
             } else {
-                (300, 1500, 375, 30)
+                (200, 1000, 250, 10)
             };
 
         let units = (self.input_tokens as u128).saturating_mul(in_rate)

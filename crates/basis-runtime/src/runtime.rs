@@ -172,6 +172,34 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         &self.audit_log
     }
 
+    /// Forks an attenuated child timeline from the active timeline (with a CoW workspace
+    /// overlay) and checks it out for the current session.
+    pub fn enter_attenuated_session(
+        &mut self,
+        name: &str,
+        requested_caps: &CapabilitySet,
+    ) -> Result<(), RuntimeError> {
+        let parent_name = self.store.active_timeline().name().to_owned();
+        let child_timeline =
+            self.store
+                .fork_attenuated(name, requested_caps, self.budget.remaining())?;
+        {
+            let mut mgr = self.overlays.lock().map_err(|_| {
+                RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+            })?;
+            let _ = mgr.fork_overlay(&parent_name, child_timeline.name())?;
+        }
+        self.store.checkout(child_timeline.name())?;
+        {
+            let mut active = self.active_timeline.lock().map_err(|_| {
+                RuntimeError::Config("active timeline mutex poisoned".to_owned())
+            })?;
+            *active = child_timeline.name().to_owned();
+        }
+        self.budget = *child_timeline.budget();
+        Ok(())
+    }
+
     /// Writes a human user prompt into the active timeline as an `Asserted` cell
     /// and stages it in the dynamic turn state for the next turn.
     pub fn submit_user_message(&mut self, text: &str) -> Result<Cell, RuntimeError> {

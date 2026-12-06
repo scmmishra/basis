@@ -9,7 +9,9 @@ pub mod viewport;
 
 pub use audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
 pub use error::RuntimeError;
-pub use llm::anthropic::{AnthropicClient, ANTHROPIC_API_KEY_ENV, ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_URL};
+pub use llm::anthropic::{
+    AnthropicClient, ANTHROPIC_API_VERSION, ANTHROPIC_DEFAULT_BASE_URL, OAUTH_API_BETA_HEADER,
+};
 pub use llm::{extract_luau_block, LlmClient, LlmResponse, TokenUsage};
 pub use runtime::{
     default_interactive_capabilities, readonly_capabilities, BasisRuntime, RuntimeConfig,

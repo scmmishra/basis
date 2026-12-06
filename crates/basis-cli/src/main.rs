@@ -3,6 +3,7 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use basis_core::{Budget, BudgetLimits, Timeline};
 use basis_host::{BasisConfig, ShellSandboxMode};
@@ -16,7 +17,7 @@ use basis_vm::VmConfig;
 const STARTER_BASIS_TOML: &str = r#"# Basis kernel host & LLM configuration
 
 [llm]
-model = "claude-sonnet-4-5"
+model = "claude-opus-5-5"
 max_tokens = 4096
 viewport_token_budget = 32000
 
@@ -88,12 +89,18 @@ fn print_usage() {
     );
 }
 
+fn default_session_budget() -> Budget {
+    Budget::new(BudgetLimits {
+        max_tokens: 500_000,
+        max_usd_cents: 1_000,
+        max_wall_secs: 3_600,
+        max_turns: 100,
+    })
+}
+
 fn cmd_init(cwd: &Path) -> Result<(), String> {
     let store_dir = cwd.join(".basis");
     let config_path = cwd.join("basis.toml");
-
-    let _store = BasisStore::open(&store_dir)
-        .map_err(|e| format!("failed to initialize .basis/ store: {e}"))?;
 
     if !config_path.exists() {
         fs::write(&config_path, STARTER_BASIS_TOML)
@@ -102,6 +109,18 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
     } else {
         println!("Kept existing {}", config_path.display());
     }
+
+    let config = BasisConfig::load(&config_path)
+        .map_err(|e| format!("failed to load basis.toml: {e}"))?;
+    let root_timeline = Timeline::root(
+        "main",
+        default_interactive_capabilities(&config),
+        default_session_budget(),
+    )
+    .map_err(|e| format!("failed to build root timeline: {e}"))?;
+
+    let _store = BasisStore::open_with_root(&store_dir, root_timeline)
+        .map_err(|e| format!("failed to initialize .basis/ store: {e}"))?;
 
     println!("Initialized Basis store at {}", store_dir.display());
     Ok(())
@@ -116,8 +135,9 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
         BasisConfig::default()
     };
 
-    let client = AnthropicClient::from_env(&config.llm.model, config.llm.max_tokens)
+    let client = AnthropicClient::from_ant_profile(&config.llm.model, config.llm.max_tokens)
         .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+    let profile_name = client.profile_name().to_owned();
 
     let caps = if readonly {
         readonly_capabilities()
@@ -125,17 +145,8 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
         default_interactive_capabilities(&config)
     };
 
-    let root_timeline = Timeline::root(
-        "main",
-        caps,
-        Budget::new(BudgetLimits {
-            max_tokens: 500_000,
-            max_usd_cents: 1_000,
-            max_wall_secs: 3_600,
-            max_turns: 100,
-        }),
-    )
-    .map_err(|e| format!("failed to build root timeline: {e}"))?;
+    let root_timeline = Timeline::root("main", caps, default_session_budget())
+        .map_err(|e| format!("failed to build root timeline: {e}"))?;
 
     let runtime_cfg = RuntimeConfig {
         store_root: store_dir,
@@ -149,9 +160,29 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     let mut runtime = BasisRuntime::open(runtime_cfg, root_timeline, Arc::new(client))
         .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
 
+    if readonly {
+        let ro_caps = readonly_capabilities();
+        let active_caps = runtime.store().active_timeline().capabilities();
+        let needs_attenuation = active_caps.act_verbs.iter().any(|v| !ro_caps.act_verbs.contains(v))
+            || !active_caps.oracles.is_empty()
+            || !active_caps.network_hosts.is_empty();
+        if needs_attenuation {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let session_name = format!("readonly-{stamp}");
+            runtime
+                .enter_attenuated_session(&session_name, &ro_caps)
+                .map_err(|e| format!("failed to enter attenuated readonly session: {e}"))?;
+        }
+    }
+
     println!(
-        "Basis interactive session (model: {}, mode: {}). Type /quit to exit.",
+        "Basis interactive session (model: {}, profile: {}, timeline: {}, mode: {}). Type /quit to exit.",
         config.llm.model,
+        profile_name,
+        runtime.store().active_timeline().name(),
         if readonly { "readonly" } else { "read-write" }
     );
 
@@ -315,8 +346,11 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
     }
 
     if store_dir.join("meta.redb").is_file() {
-        let store = BasisStore::open(&store_dir)
+        let mut store = BasisStore::open(&store_dir)
             .map_err(|e| format!("failed to open .basis/ store: {e}"))?;
+        if let Some(last_timeline) = entries.last().map(|e| e.timeline.as_str()) {
+            let _ = store.checkout(last_timeline);
+        }
         let cells = store
             .query(&QueryFilter::all())
             .map_err(|e| format!("failed to query cells: {e}"))?;

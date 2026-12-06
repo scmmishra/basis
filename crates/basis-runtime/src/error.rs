@@ -28,8 +28,8 @@ pub enum RuntimeError {
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
 
-    #[error("missing environment variable '{0}'")]
-    MissingEnvVar(String),
+    #[error("Anthropic authentication error: {0}")]
+    Auth(String),
 
     #[error("Anthropic API error (HTTP {status}): {body}")]
     ApiError { status: u16, body: String },

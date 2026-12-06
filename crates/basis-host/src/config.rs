@@ -10,7 +10,7 @@ use crate::HostError;
 const ORACLE_HASH_DOMAIN: &[u8] = b"basis.oracle.v1";
 const DEFAULT_ORACLE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_LLM_MODEL: &str = "claude-sonnet-4-5";
+const DEFAULT_LLM_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 const DEFAULT_VIEWPORT_TOKEN_BUDGET: usize = 32_000;
 
