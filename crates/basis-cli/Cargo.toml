@@ -1,0 +1,19 @@
+[package]
+name = "basis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Interactive CLI client for the Basis cognitive kernel"
+
+[[bin]]
+name = "basis"
+path = "src/main.rs"
+
+[dependencies]
+basis-core = { path = "../basis-core" }
+basis-store = { path = "../basis-store" }
+basis-vm = { path = "../basis-vm" }
+basis-host = { path = "../basis-host" }
+basis-runtime = { path = "../basis-runtime" }
+serde_json.workspace = true
+tokio.workspace = true

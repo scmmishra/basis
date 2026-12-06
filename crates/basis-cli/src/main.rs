@@ -1,0 +1,340 @@
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use basis_core::{Budget, BudgetLimits, Timeline};
+use basis_host::{BasisConfig, ShellSandboxMode};
+use basis_runtime::{
+    default_interactive_capabilities, readonly_capabilities, AnthropicClient, AuditEntry, AuditLog,
+    BasisRuntime, RuntimeConfig, StepOutcome, TokenUsage,
+};
+use basis_store::{BasisStore, QueryFilter};
+use basis_vm::VmConfig;
+
+const STARTER_BASIS_TOML: &str = r#"# Basis kernel host & LLM configuration
+
+[llm]
+model = "claude-sonnet-4-5"
+max_tokens = 4096
+viewport_token_budget = 32000
+
+[actions.read_file]
+approval = "auto"
+
+[actions.write_file]
+approval = "human"
+
+[actions.edit_file]
+approval = "human"
+
+[actions.shell]
+approval = "human"
+timeout_secs = 30
+
+# Example hash-pinned oracle:
+# [oracles.cargo_test]
+# command = ["cargo", "test"]
+# pinned_hash = "<64-hex-blake3>"
+# timeout_secs = 120
+"#;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_usage();
+        return Ok(());
+    };
+
+    let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+
+    match cmd {
+        "init" => cmd_init(&cwd),
+        "chat" => {
+            let readonly = args[1..].iter().any(|a| a == "--readonly");
+            cmd_chat(&cwd, readonly).await
+        }
+        "log" => cmd_log(&cwd),
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => {
+            print_usage();
+            Err(format!("unknown subcommand '{other}'"))
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Basis Layer 0 Cognitive Kernel CLI\n\n\
+         Usage:\n  \
+           basis init                Initialize .basis/ store and starter basis.toml\n  \
+           basis chat [--readonly]   Start an interactive Read-Eval-Render session\n  \
+           basis log                 Inspect the persisted audit trail and cell provenance"
+    );
+}
+
+fn cmd_init(cwd: &Path) -> Result<(), String> {
+    let store_dir = cwd.join(".basis");
+    let config_path = cwd.join("basis.toml");
+
+    let _store = BasisStore::open(&store_dir)
+        .map_err(|e| format!("failed to initialize .basis/ store: {e}"))?;
+
+    if !config_path.exists() {
+        fs::write(&config_path, STARTER_BASIS_TOML)
+            .map_err(|e| format!("failed to write basis.toml: {e}"))?;
+        println!("Created {}", config_path.display());
+    } else {
+        println!("Kept existing {}", config_path.display());
+    }
+
+    println!("Initialized Basis store at {}", store_dir.display());
+    Ok(())
+}
+
+async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
+    let store_dir = cwd.join(".basis");
+    let config_path = cwd.join("basis.toml");
+    let config = if config_path.is_file() {
+        BasisConfig::load(&config_path).map_err(|e| format!("failed to load basis.toml: {e}"))?
+    } else {
+        BasisConfig::default()
+    };
+
+    let client = AnthropicClient::from_env(&config.llm.model, config.llm.max_tokens)
+        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+
+    let caps = if readonly {
+        readonly_capabilities()
+    } else {
+        default_interactive_capabilities(&config)
+    };
+
+    let root_timeline = Timeline::root(
+        "main",
+        caps,
+        Budget::new(BudgetLimits {
+            max_tokens: 500_000,
+            max_usd_cents: 1_000,
+            max_wall_secs: 3_600,
+            max_turns: 100,
+        }),
+    )
+    .map_err(|e| format!("failed to build root timeline: {e}"))?;
+
+    let runtime_cfg = RuntimeConfig {
+        store_root: store_dir,
+        workspace_root: PathBuf::from(cwd),
+        config_base_dir: PathBuf::from(cwd),
+        basis_config: config.clone(),
+        vm_config: VmConfig::default(),
+        sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+    };
+
+    let mut runtime = BasisRuntime::open(runtime_cfg, root_timeline, Arc::new(client))
+        .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
+
+    println!(
+        "Basis interactive session (model: {}, mode: {}). Type /quit to exit.",
+        config.llm.model,
+        if readonly { "readonly" } else { "read-write" }
+    );
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+
+    loop {
+        print!("\nbasis> ");
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "/quit" || input == "/exit" {
+            break;
+        }
+
+        runtime
+            .submit_user_message(input)
+            .map_err(|e| format!("failed to store Asserted message: {e}"))?;
+
+        let mut finished_session = false;
+        loop {
+            let mut outcome = runtime
+                .step_turn()
+                .await
+                .map_err(|e| format!("turn failed: {e}"))?;
+
+            let mut should_continue = false;
+            loop {
+                match outcome {
+                    StepOutcome::Continue {
+                        usage,
+                        usd_cents,
+                        audit_entry,
+                    } => {
+                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        should_continue = true;
+                        break;
+                    }
+                    StepOutcome::Reply {
+                        messages,
+                        usage,
+                        usd_cents,
+                        audit_entry,
+                    } => {
+                        for msg in messages {
+                            println!("\n{msg}");
+                        }
+                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        should_continue = false;
+                        break;
+                    }
+                    StepOutcome::Done {
+                        summary,
+                        usage,
+                        usd_cents,
+                        audit_entry,
+                        ..
+                    } => {
+                        println!("\n[DONE] {summary}");
+                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        finished_session = true;
+                        break;
+                    }
+                    StepOutcome::ApprovalRequired {
+                        action,
+                        args,
+                        usage,
+                        usd_cents,
+                        audit_entry,
+                        ..
+                    } => {
+                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        println!("\n[APPROVAL REQUIRED] action={action} args={args}");
+                        print!("Approve this action? [y/N]: ");
+                        io::stdout().flush().map_err(|e| e.to_string())?;
+                        let mut answer = String::new();
+                        let _ = reader.read_line(&mut answer).map_err(|e| e.to_string())?;
+                        let normalized = answer.trim().to_ascii_lowercase();
+                        if normalized == "y" || normalized == "yes" {
+                            outcome = runtime
+                                .approve_pending_action()
+                                .map_err(|e| format!("approved turn failed: {e}"))?;
+                            continue;
+                        } else {
+                            runtime
+                                .reject_pending_action("denied by human at CLI prompt")
+                                .map_err(|e| format!("failed to reject action: {e}"))?;
+                            println!("Action '{action}' rejected.");
+                            should_continue = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if finished_session {
+                return Ok(());
+            }
+            if !should_continue {
+                break;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_turn_stats(entry: &AuditEntry, usage: TokenUsage, usd_cents: u64, budget: &Budget) {
+    println!(
+        "[turn {} | timeline={} | in={} out={} cache_w={} cache_r={} | cost={}c | rem_tokens={}]",
+        entry.turn,
+        entry.timeline,
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_creation_input_tokens,
+        usage.cache_read_input_tokens,
+        usd_cents,
+        budget.remaining_tokens()
+    );
+}
+
+fn cmd_log(cwd: &Path) -> Result<(), String> {
+    let store_dir = cwd.join(".basis");
+    let audit_log = AuditLog::new(store_dir.join("audit.jsonl"));
+    let entries = audit_log
+        .read_all()
+        .map_err(|e| format!("failed to read audit log: {e}"))?;
+
+    if entries.is_empty() {
+        println!("No audit entries recorded yet.");
+    } else {
+        println!("=== Basis Audit Trail ({} turns) ===", entries.len());
+        for entry in &entries {
+            let syscalls: Vec<String> = entry
+                .syscalls
+                .iter()
+                .map(|s| format!("{}({})", s.name, s.detail))
+                .collect();
+            println!(
+                "Turn {} [{}] pin={} viewport={} tokens={} (cache_w={}, cache_r={}) cost={}c",
+                entry.turn,
+                entry.timeline,
+                entry.snapshot_pin,
+                &entry.viewport_hash.to_hex()[..12],
+                entry.usage.total_tokens(),
+                entry.usage.cache_creation_input_tokens,
+                entry.usage.cache_read_input_tokens,
+                entry.usd_cents
+            );
+            println!("  syscalls: {}", if syscalls.is_empty() { "<none>".to_owned() } else { syscalls.join(", ") });
+            println!("  outcome:  {:?}", entry.outcome);
+        }
+    }
+
+    if store_dir.join("meta.redb").is_file() {
+        let store = BasisStore::open(&store_dir)
+            .map_err(|e| format!("failed to open .basis/ store: {e}"))?;
+        let cells = store
+            .query(&QueryFilter::all())
+            .map_err(|e| format!("failed to query cells: {e}"))?;
+        println!(
+            "\n=== Active Timeline '{}' Cells ({}) ===",
+            store.active_timeline().name(),
+            cells.len()
+        );
+        for cell in cells {
+            println!(
+                "  [{} | {} | key={}] deps={}",
+                &cell.id().to_string()[..12],
+                cell.provenance(),
+                cell.key().unwrap_or("<anonymous>"),
+                cell.depends_on().len()
+            );
+        }
+    }
+
+    Ok(())
+}

@@ -1,0 +1,21 @@
+[package]
+name = "basis-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-Eval-Render runtime loop, prompt-cached Anthropic client, and Viewport renderer for Basis"
+
+[dependencies]
+basis-core = { path = "../basis-core" }
+basis-store = { path = "../basis-store" }
+basis-vm = { path = "../basis-vm" }
+basis-host = { path = "../basis-host" }
+blake3.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

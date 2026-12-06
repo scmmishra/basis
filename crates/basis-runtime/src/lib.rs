@@ -1,0 +1,21 @@
+//! Read–Eval–Render runtime loop, prompt-cached Anthropic Messages client,
+//! Viewport renderer with Overflow Manifest, and audit logging for Basis.
+
+pub mod audit;
+pub mod error;
+pub mod llm;
+pub mod runtime;
+pub mod viewport;
+
+pub use audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
+pub use error::RuntimeError;
+pub use llm::anthropic::{AnthropicClient, ANTHROPIC_API_KEY_ENV, ANTHROPIC_API_VERSION, ANTHROPIC_MESSAGES_URL};
+pub use llm::{extract_luau_block, LlmClient, LlmResponse, TokenUsage};
+pub use runtime::{
+    default_interactive_capabilities, readonly_capabilities, BasisRuntime, RuntimeConfig,
+    StepOutcome,
+};
+pub use viewport::{
+    estimate_tokens, render_viewport, DynamicTurnInput, RenderedViewport, ViewportState,
+    STATIC_SYSTEM_PROMPT,
+};

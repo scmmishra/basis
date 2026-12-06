@@ -15,7 +15,7 @@ mod overlay;
 mod process;
 
 pub use actions::{apply_file_mutations, FileMutation, HostActionDriver};
-pub use config::{ActionConfig, ApprovalPolicy, BasisConfig, OracleConfig};
+pub use config::{ActionConfig, ApprovalPolicy, BasisConfig, LlmConfig, OracleConfig};
 pub use error::HostError;
 pub use oracle::{HostOracleRunner, OracleRunResult};
 pub use overlay::{CloneStrategy, OverlayManager, ResolvedPath};
