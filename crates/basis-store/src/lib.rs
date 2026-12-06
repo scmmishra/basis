@@ -3,7 +3,7 @@
 //! `basis-store` persists state to a configurable directory (e.g. `.basis/`):
 //! - **Blob Store ([`BlobStore`]):** Write-once, content-addressed BLAKE3 storage for payloads.
 //! - **Metadata & Graph DB (`redb`):** Transactional persistence for immutable cell versions,
-//!   timeline snapshots, pinned audit snapshots, and search indexes.
+//!   timeline snapshots, and pinned audit snapshots.
 //! - **In-Memory Working Set & Truth Engine ([`BasisStore`]):** Hot active-timeline graph,
 //!   turn-scoped read-set tracking, staleness cascades, promotion gates, timeline branching,
 //!   queries ([`QueryFilter`]), and garbage collection ([`GcReport`]).

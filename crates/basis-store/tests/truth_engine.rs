@@ -474,3 +474,174 @@ fn crash_recovery_reopens_all_cells_timelines_receipts_and_blobs_intact() {
     assert_eq!(rec_verified.depends_on(), &[root_id]);
     assert!(rec_verified.validate().is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// 7. Regression tests for review fixes (#1, #2, #4, #6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_rejects_both_sides_conflict_and_advances_base_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let mut store = BasisStore::open(dir.path()).unwrap();
+
+    // Branch promotes Observed cell O -> Verified while parent invalidates O -> Stale.
+    let obs = store
+        .put_observed(Some("srv:health".to_owned()), b"pid=1234", vec![])
+        .unwrap();
+
+    store.fork("verify-branch").unwrap();
+    store.checkout("verify-branch").unwrap();
+    let _ = store
+        .promote(obs.id(), receipt_for(obs.hash(), "http_health"))
+        .unwrap();
+
+    store.checkout("main").unwrap();
+    let _ = store.invalidate(obs.id()).unwrap();
+
+    // Merge must refuse to overwrite main's Stale cell with the branch's outdated Verified cell.
+    let err = store.merge("verify-branch").unwrap_err();
+    assert!(matches!(err, StoreError::MergeGateFailed { .. }));
+    let main_obs = store.peek(obs.id()).unwrap();
+    assert_eq!(main_obs.provenance(), Provenance::Stale);
+    assert!(main_obs.receipt().is_none());
+
+    // After a valid merge, base_snapshot advances so re-merging is a clean no-op.
+    store.fork("clean-branch").unwrap();
+    store.checkout("clean-branch").unwrap();
+    let c = store.put(Some("k:ok".to_owned()), b"good").unwrap();
+    let _ = store
+        .promote(c.id(), receipt_for(c.hash(), "cargo_test"))
+        .unwrap();
+
+    store.checkout("main").unwrap();
+    let first = store.merge("clean-branch").unwrap();
+    assert_eq!(first.merged_cells, vec![c.id()]);
+
+    let second = store.merge("clean-branch").unwrap();
+    assert!(second.merged_cells.is_empty());
+}
+
+#[test]
+fn merge_with_targets_enforces_non_empty_targets_and_unverified_inferred_gate() {
+    let dir = TempDir::new().unwrap();
+    let mut store = BasisStore::open(dir.path()).unwrap();
+
+    let pre_fork = store.put(Some("pre".to_owned()), b"base").unwrap();
+    let pre_fork = store
+        .promote(pre_fork.id(), receipt_for(pre_fork.hash(), "cargo_test"))
+        .unwrap();
+
+    store.fork("mixed-branch").unwrap();
+    store.checkout("mixed-branch").unwrap();
+
+    let verified_target = store.put(Some("target".to_owned()), b"verified").unwrap();
+    let verified_target = store
+        .promote(
+            verified_target.id(),
+            receipt_for(verified_target.hash(), "cargo_test"),
+        )
+        .unwrap();
+    let unverified_sibling = store.put(Some("junk".to_owned()), b"unverified").unwrap();
+
+    store.checkout("main").unwrap();
+
+    // Empty targets slice must be rejected.
+    assert!(matches!(
+        store.merge_with_targets("mixed-branch", &[]),
+        Err(StoreError::MergeGateFailed { .. })
+    ));
+
+    // Passing a pre-fork Verified cell cannot smuggle unverified_sibling into main.
+    assert!(matches!(
+        store.merge_with_targets("mixed-branch", &[pre_fork.id()]),
+        Err(StoreError::MergeGateFailed { .. })
+    ));
+
+    // Passing verified_target still rejects while unverified_sibling exists on the branch.
+    assert!(matches!(
+        store.merge_with_targets("mixed-branch", &[verified_target.id()]),
+        Err(StoreError::MergeGateFailed { .. })
+    ));
+    assert!(store.peek(unverified_sibling.id()).is_none());
+
+    // Once unverified_sibling is promoted too, merge_with_targets succeeds.
+    store.checkout("mixed-branch").unwrap();
+    let _ = store
+        .promote(
+            unverified_sibling.id(),
+            receipt_for(unverified_sibling.hash(), "cargo_test"),
+        )
+        .unwrap();
+    store.checkout("main").unwrap();
+    let report = store
+        .merge_with_targets("mixed-branch", &[verified_target.id()])
+        .unwrap();
+    assert_eq!(report.merged_cells.len(), 2);
+}
+
+#[test]
+fn identical_put_does_not_downgrade_existing_verified_cell() {
+    let dir = TempDir::new().unwrap();
+    let mut store = BasisStore::open(dir.path()).unwrap();
+
+    let root = store
+        .put_observed(Some("src:a".to_owned()), b"source", vec![])
+        .unwrap();
+
+    store.reset_read_set();
+    let _ = store.get(root.id()).unwrap();
+    let inferred = store
+        .put(Some("decision:a".to_owned()), b"use sse")
+        .unwrap();
+    let receipt = receipt_for(inferred.hash(), "policy_check");
+    let verified = store.promote(inferred.id(), receipt.clone()).unwrap();
+
+    // Re-emitting the exact same put() with the exact same read set preserves Verified + Receipt.
+    store.reset_read_set();
+    let _ = store.get(root.id()).unwrap();
+    let re_put = store
+        .put(Some("decision:a".to_owned()), b"use sse")
+        .unwrap();
+
+    assert_eq!(re_put.id(), verified.id());
+    assert_eq!(re_put.provenance(), Provenance::Verified);
+    assert_eq!(re_put.receipt(), Some(&receipt));
+    assert_eq!(store.peek(verified.id()).unwrap().receipt(), Some(&receipt));
+}
+
+#[test]
+fn large_payload_is_not_duplicated_into_metadata_db_and_remains_searchable() {
+    let dir = TempDir::new().unwrap();
+    let mut store = BasisStore::open(dir.path()).unwrap();
+
+    let mut large_log = vec![b'x'; 256 * 1024];
+    large_log.extend_from_slice(b"\nUNIQUE_NEEDLE_MARKER\n");
+
+    let cell = store
+        .put_observed(Some("log:test".to_owned()), &large_log, vec![])
+        .unwrap();
+    let _ = store
+        .promote(cell.id(), receipt_for(cell.hash(), "log_check"))
+        .unwrap();
+
+    let hits = store
+        .query(&QueryFilter::text_contains("unique_needle_marker"))
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id(), cell.id());
+
+    drop(store);
+
+    // meta.redb must not contain the payload bytes (only compact headers/snapshots).
+    let db_bytes = fs::read(dir.path().join("meta.redb")).unwrap();
+    let needle_upper = b"UNIQUE_NEEDLE_MARKER";
+    let needle_lower = b"unique_needle_marker";
+    assert!(
+        !db_bytes.windows(needle_upper.len()).any(|w| w == needle_upper),
+        "meta.redb must not store raw payload bytes"
+    );
+    assert!(
+        !db_bytes.windows(needle_lower.len()).any(|w| w == needle_lower),
+        "meta.redb must not store lowercased payload copies"
+    );
+}
