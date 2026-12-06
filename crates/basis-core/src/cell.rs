@@ -227,10 +227,26 @@ impl Cell {
         )
     }
 
-    /// Promotes this cell to [`Provenance::Verified`] using an oracle [`Receipt`],
+    /// Promotes this cell from [`Provenance::Inferred`] or [`Provenance::Observed`]
+    /// to [`Provenance::Verified`] using an oracle [`Receipt`] matching `self.hash()`,
     /// updating its content hash.
     pub fn promote(&mut self, receipt: Receipt) -> Result<(), CoreError> {
         receipt.validate()?;
+        if !matches!(self.provenance, Provenance::Inferred | Provenance::Observed) {
+            return Err(CoreError::InvalidPromotion {
+                provenance: self.provenance,
+                reason: "only Inferred or Observed cells may be promoted to Verified".to_owned(),
+            });
+        }
+        if receipt.input_hash != self.hash {
+            return Err(CoreError::InvalidPromotion {
+                provenance: self.provenance,
+                reason: format!(
+                    "receipt input_hash {} does not match cell hash {}",
+                    receipt.input_hash, self.hash
+                ),
+            });
+        }
         self.provenance = Provenance::Verified;
         self.receipt = Some(receipt);
         self.hash = self.compute_hash();

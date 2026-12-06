@@ -220,6 +220,56 @@ fn marking_verified_cell_stale_always_revokes_receipt_and_updates_hash() {
 }
 
 #[test]
+fn cell_promote_enforces_provenance_and_input_hash_invariants() {
+    let payload = BlobHash::of_bytes(b"cell-body");
+
+    // Mismatched input_hash must fail.
+    let inferred = Cell::new(None, payload, Provenance::Inferred, vec![]).unwrap();
+    let wrong_receipt = sample_receipt(Hash::of(b"different-cell"));
+    assert!(matches!(
+        inferred.promoted(wrong_receipt),
+        Err(CoreError::InvalidPromotion {
+            provenance: Provenance::Inferred,
+            ..
+        })
+    ));
+
+    // Observed cells can be promoted with a matching input_hash.
+    let observed = Cell::new(None, payload, Provenance::Observed, vec![]).unwrap();
+    let verified = observed.promoted(sample_receipt(observed.hash())).unwrap();
+    assert_eq!(verified.provenance(), Provenance::Verified);
+
+    // Already-Verified cells cannot be promoted again directly.
+    assert!(matches!(
+        verified.promoted(sample_receipt(verified.hash())),
+        Err(CoreError::InvalidPromotion {
+            provenance: Provenance::Verified,
+            ..
+        })
+    ));
+
+    // Stale cells cannot be promoted directly.
+    let stale = verified.invalidated();
+    assert!(matches!(
+        stale.promoted(sample_receipt(stale.hash())),
+        Err(CoreError::InvalidPromotion {
+            provenance: Provenance::Stale,
+            ..
+        })
+    ));
+
+    // Asserted cells cannot be promoted via oracle.
+    let asserted = Cell::new(None, payload, Provenance::Asserted, vec![]).unwrap();
+    assert!(matches!(
+        asserted.promoted(sample_receipt(asserted.hash())),
+        Err(CoreError::InvalidPromotion {
+            provenance: Provenance::Asserted,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn cell_serde_rejects_forged_verified_or_stale_with_receipt() {
     let payload = BlobHash::of_bytes(b"payload");
     let cell = Cell::new(None, payload, Provenance::Inferred, vec![]).unwrap();

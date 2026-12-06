@@ -645,3 +645,86 @@ fn large_payload_is_not_duplicated_into_metadata_db_and_remains_searchable() {
         "meta.redb must not store lowercased payload copies"
     );
 }
+
+#[test]
+fn merge_succeeds_when_branch_invalidates_inherited_cell_and_produces_fresh_verified_target() {
+    let dir = TempDir::new().unwrap();
+    let mut store = BasisStore::open(dir.path()).unwrap();
+
+    // Main has an observed file and a verified analysis depending on it.
+    let file = store
+        .put_observed(Some("file:lib.rs".to_owned()), b"v1", vec![])
+        .unwrap();
+    store.reset_read_set();
+    let _ = store.get(file.id()).unwrap();
+    let old_analysis = store
+        .put(Some("analysis:v1".to_owned()), b"based on v1")
+        .unwrap();
+    let old_analysis = store
+        .promote(
+            old_analysis.id(),
+            receipt_for(old_analysis.hash(), "cargo_test"),
+        )
+        .unwrap();
+
+    // Fork a feature branch to edit the file.
+    store.fork("edit-file").unwrap();
+
+    // Main independently adds a post-fork verified cell depending on old_analysis.
+    store.reset_read_set();
+    let _ = store.get(old_analysis.id()).unwrap();
+    let parent_dependent = store
+        .put(Some("report:v1".to_owned()), b"summary of v1")
+        .unwrap();
+    let parent_dependent = store
+        .promote(
+            parent_dependent.id(),
+            receipt_for(parent_dependent.hash(), "report_check"),
+        )
+        .unwrap();
+
+    // Branch updates file -> cascades Stale to inherited old_analysis, then writes + verifies new_analysis.
+    store.checkout("edit-file").unwrap();
+    let (updated_file, stale_deps) = store.update_observed(file.id(), b"v2").unwrap();
+    assert_eq!(stale_deps, vec![old_analysis.id()]);
+    assert_eq!(
+        store.peek(old_analysis.id()).unwrap().provenance(),
+        Provenance::Stale
+    );
+
+    store.reset_read_set();
+    let _ = store.get(updated_file.id()).unwrap();
+    let new_analysis = store
+        .put(Some("analysis:v2".to_owned()), b"based on v2")
+        .unwrap();
+    let new_analysis = store
+        .promote(
+            new_analysis.id(),
+            receipt_for(new_analysis.hash(), "cargo_test"),
+        )
+        .unwrap();
+
+    // Merging back into main must succeed: new_analysis lands Verified, and
+    // both old_analysis and main's post-fork parent_dependent become Stale with receipts stripped.
+    store.checkout("main").unwrap();
+    let report = store.merge("edit-file").unwrap();
+    assert!(report.merged_cells.contains(&new_analysis.id()));
+    assert!(report.invalidated_parent_cells.contains(&parent_dependent.id()));
+
+    assert_eq!(
+        store.peek(new_analysis.id()).unwrap().provenance(),
+        Provenance::Verified
+    );
+    assert_eq!(
+        store.read_blob(store.peek(file.id()).unwrap().payload_ref()).unwrap(),
+        b"v2"
+    );
+
+    let main_old = store.peek(old_analysis.id()).unwrap();
+    assert_eq!(main_old.provenance(), Provenance::Stale);
+    assert!(main_old.receipt().is_none());
+
+    let main_dep = store.peek(parent_dependent.id()).unwrap();
+    assert_eq!(main_dep.provenance(), Provenance::Stale);
+    assert!(main_dep.receipt().is_none());
+}

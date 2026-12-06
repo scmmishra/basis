@@ -3,8 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use basis_core::{
-    BlobHash, Budget, BudgetLimits, CapabilitySet, Cell, CellId, Hash, Provenance, Receipt,
-    Timeline,
+    BlobHash, Budget, BudgetLimits, CapabilitySet, Cell, CellId, CoreError, Hash, Provenance,
+    Receipt, Timeline,
 };
 
 use crate::blob::BlobStore;
@@ -414,31 +414,6 @@ impl BasisStore {
             .cloned()
             .ok_or(StoreError::CellNotFound(id))?;
 
-        receipt.validate()?;
-
-        if !matches!(
-            existing.provenance(),
-            Provenance::Inferred | Provenance::Observed
-        ) {
-            return Err(StoreError::InvalidPromotion {
-                id,
-                provenance: existing.provenance(),
-                reason: "only Inferred or Observed cells may be promoted to Verified".to_owned(),
-            });
-        }
-
-        if receipt.input_hash != existing.hash() {
-            return Err(StoreError::InvalidPromotion {
-                id,
-                provenance: existing.provenance(),
-                reason: format!(
-                    "receipt input_hash {} does not match cell hash {}",
-                    receipt.input_hash,
-                    existing.hash()
-                ),
-            });
-        }
-
         for ancestor_id in self.working_set.ancestors_of(id) {
             if let Some(ancestor) = self.working_set.cells.get(&ancestor_id) {
                 if ancestor.provenance() == Provenance::Stale {
@@ -451,7 +426,14 @@ impl BasisStore {
             }
         }
 
-        let promoted = existing.promoted(receipt)?;
+        let promoted = existing.promoted(receipt).map_err(|err| match err {
+            CoreError::InvalidPromotion { provenance, reason } => StoreError::InvalidPromotion {
+                id,
+                provenance,
+                reason,
+            },
+            other => StoreError::Core(other),
+        })?;
 
         let mut next_record = self.working_set.record();
         next_record.snapshot.insert(promoted.id(), promoted.hash());
@@ -739,10 +721,16 @@ impl BasisStore {
                 .get(&cid)
                 .ok_or(StoreError::CellNotFound(cid))?;
             if cell.provenance() == Provenance::Stale {
-                return Err(StoreError::MergeGateFailed {
-                    branch: branch.to_owned(),
-                    reason: format!("changed cell {cid} is Stale"),
-                });
+                // Reject branch-created cells that became Stale. Inherited pre-fork cells
+                // invalidated by a branch edit may propagate Stale to parent, provided no
+                // merged target or non-Stale cell depends on them and a Verified target exists.
+                if !branch_record.base_snapshot.contains_key(&cid) {
+                    return Err(StoreError::MergeGateFailed {
+                        branch: branch.to_owned(),
+                        reason: format!("branch-created cell {cid} is Stale"),
+                    });
+                }
+                continue;
             }
             if let Some(bad_dep_reason) = check_merge_dependencies(
                 cid,
@@ -839,13 +827,17 @@ impl BasisStore {
             }
         }
 
-        // Determine if any existing parent cell had its payload_ref replaced by the merge.
+        // Determine if any existing parent cell had its payload replaced or became Stale
+        // so unmerged parent-only dependents cascade to Stale as well.
         let mut parent_stale_roots = Vec::new();
         for &cid in &changed_ids {
             if let (Some(old_parent), Some(new_branch)) =
                 (self.working_set.cells.get(&cid), branch_cells.get(&cid))
             {
-                if old_parent.payload_ref() != new_branch.payload_ref() {
+                if old_parent.payload_ref() != new_branch.payload_ref()
+                    || (old_parent.provenance() != Provenance::Stale
+                        && new_branch.provenance() == Provenance::Stale)
+                {
                     parent_stale_roots.push(cid);
                 }
             }

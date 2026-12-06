@@ -3,6 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::Provenance;
+
 /// Category of capability involved in an attenuation failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CapabilityKind {
@@ -53,6 +55,12 @@ pub enum CoreError {
 
     #[error("cannot construct a Verified cell directly without an oracle receipt")]
     UnverifiedPromotion,
+
+    #[error("cannot promote cell with provenance {provenance}: {reason}")]
+    InvalidPromotion {
+        provenance: Provenance,
+        reason: String,
+    },
 
     #[error("invalid oracle receipt: {0}")]
     InvalidReceipt(String),
