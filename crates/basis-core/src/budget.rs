@@ -123,6 +123,17 @@ impl Budget {
         self.max_turns.saturating_sub(self.spent_turns)
     }
 
+    /// Returns the remaining allowance across all budget dimensions.
+    #[must_use]
+    pub const fn remaining(&self) -> BudgetLimits {
+        BudgetLimits {
+            max_tokens: self.remaining_tokens(),
+            max_usd_cents: self.remaining_usd_cents(),
+            max_wall_secs: self.remaining_wall_secs(),
+            max_turns: self.remaining_turns(),
+        }
+    }
+
     /// Returns `true` if any dimension has zero remaining allowance.
     #[must_use]
     pub const fn is_exhausted(&self) -> bool {

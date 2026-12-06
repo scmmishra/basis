@@ -40,9 +40,6 @@ pub enum StoreError {
     #[error("cannot drop active timeline '{0}'; checkout another timeline first")]
     CannotDropActiveTimeline(String),
 
-    #[error("store has no active timeline initialized")]
-    MissingActiveTimeline,
-
     #[error("cannot promote cell {id} with provenance {provenance}: {reason}")]
     InvalidPromotion {
         id: CellId,

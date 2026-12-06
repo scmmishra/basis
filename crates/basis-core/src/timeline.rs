@@ -2,13 +2,73 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Budget, BudgetLimits, CapabilityKind, CapabilitySet, CoreError};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lineage {
+    Root,
+    Child { parent: String },
+}
+
 /// Metadata describing an execution timeline, its lineage, capabilities, and budget.
+///
+/// Illegal timeline states (empty names, self-parenting, invalid capability patterns)
+/// are rejected at both construction and deserialization boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawTimeline", into = "RawTimeline")]
 pub struct Timeline {
+    name: String,
+    lineage: Lineage,
+    capabilities: CapabilitySet,
+    budget: Budget,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawTimeline {
     name: String,
     parent: Option<String>,
     capabilities: CapabilitySet,
     budget: Budget,
+}
+
+impl From<Timeline> for RawTimeline {
+    fn from(timeline: Timeline) -> Self {
+        let parent = match timeline.lineage {
+            Lineage::Root => None,
+            Lineage::Child { parent } => Some(parent),
+        };
+        Self {
+            name: timeline.name,
+            parent,
+            capabilities: timeline.capabilities,
+            budget: timeline.budget,
+        }
+    }
+}
+
+impl TryFrom<RawTimeline> for Timeline {
+    type Error = CoreError;
+
+    fn try_from(raw: RawTimeline) -> Result<Self, Self::Error> {
+        validate_timeline_name(&raw.name)?;
+        raw.capabilities.validate()?;
+        let lineage = match raw.parent {
+            None => Lineage::Root,
+            Some(parent) => {
+                validate_timeline_name(&parent)?;
+                if parent == raw.name {
+                    return Err(CoreError::InvalidTimelineName(format!(
+                        "timeline '{parent}' cannot be its own parent"
+                    )));
+                }
+                Lineage::Child { parent }
+            }
+        };
+        Ok(Self {
+            name: raw.name,
+            lineage,
+            capabilities: raw.capabilities,
+            budget: raw.budget,
+        })
+    }
 }
 
 impl Timeline {
@@ -25,7 +85,7 @@ impl Timeline {
 
         Ok(Self {
             name,
-            parent: None,
+            lineage: Lineage::Root,
             capabilities,
             budget,
         })
@@ -69,7 +129,9 @@ impl Timeline {
 
         Ok(Self {
             name,
-            parent: Some(self.name.clone()),
+            lineage: Lineage::Child {
+                parent: self.name.clone(),
+            },
             capabilities,
             budget,
         })
@@ -84,7 +146,10 @@ impl Timeline {
     /// Returns the parent timeline's name, or `None` if this is a root timeline.
     #[must_use]
     pub fn parent(&self) -> Option<&str> {
-        self.parent.as_deref()
+        match &self.lineage {
+            Lineage::Root => None,
+            Lineage::Child { parent } => Some(parent.as_str()),
+        }
     }
 
     /// Returns the timeline's immutable [`CapabilitySet`].

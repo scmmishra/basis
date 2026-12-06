@@ -380,7 +380,13 @@ fn parse_host_pattern(raw: &str) -> Result<ParsedHost, CoreError> {
 
     let (host_part, port) = if let Some((h, p)) = raw.rsplit_once(':') {
         if h.contains(':') {
-            // Multiple colons (e.g., raw IPv6 without port splitting); treat whole string as host.
+            // Multiple colons: only accept valid hex/colon IPv6 literals, not arbitrary junk.
+            if !raw.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+                return Err(CoreError::InvalidCapabilityPattern {
+                    kind: CapabilityKind::NetworkHost,
+                    detail: format!("invalid IPv6 host pattern '{raw}'"),
+                });
+            }
             (raw, None)
         } else {
             let parsed_port = p

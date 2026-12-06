@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,9 @@ use basis_core::{
 
 use crate::blob::BlobStore;
 use crate::db::{AuditSnapshot, MetadataDb, TimelineRecord};
+use crate::graph::CellGraph;
+use crate::merge::plan_merge;
+use crate::query::execute_query;
 use crate::{QueryFilter, StoreError};
 
 const DEFAULT_ROOT_TIMELINE: &str = "main";
@@ -19,7 +22,8 @@ const DEFAULT_MAX_FORK_DEPTH: u32 = 8;
 pub struct MergeReport {
     /// Cell IDs applied from the child branch into the active parent timeline.
     pub merged_cells: Vec<CellId>,
-    /// Downstream parent cells invalidated because a merged cell replaced an existing payload.
+    /// Downstream parent cells invalidated because a merged cell replaced an existing payload
+    /// or propagated `Stale`.
     pub invalidated_parent_cells: Vec<CellId>,
 }
 
@@ -32,109 +36,21 @@ pub struct GcReport {
     pub retained_blobs: usize,
 }
 
-/// Hot in-memory working set for the currently active timeline.
-///
-/// Keeps only the active timeline's graph structure (cell headers and reverse
-/// dependency edges) hot in RAM; payloads stay in the content-addressed blob store.
+/// Active timeline state held hot in RAM.
 #[derive(Debug, Clone)]
-struct WorkingSet {
+struct ActiveState {
     timeline: Timeline,
-    snapshot: BTreeMap<CellId, Hash>,
     base_snapshot: BTreeMap<CellId, Hash>,
-    cells: BTreeMap<CellId, Cell>,
-    reverse_deps: BTreeMap<CellId, BTreeSet<CellId>>,
+    graph: CellGraph,
 }
 
-impl WorkingSet {
-    fn from_loaded(
-        timeline: Timeline,
-        snapshot: BTreeMap<CellId, Hash>,
-        base_snapshot: BTreeMap<CellId, Hash>,
-        cells: BTreeMap<CellId, Cell>,
-    ) -> Self {
-        let mut reverse_deps: BTreeMap<CellId, BTreeSet<CellId>> = BTreeMap::new();
-        for (&cid, cell) in &cells {
-            for &dep in cell.depends_on() {
-                reverse_deps.entry(dep).or_default().insert(cid);
-            }
-        }
-        Self {
-            timeline,
-            snapshot,
-            base_snapshot,
-            cells,
-            reverse_deps,
-        }
-    }
-
-    fn upsert_cell(&mut self, cell: Cell) {
-        let cid = cell.id();
-        if let Some(old) = self.cells.get(&cid) {
-            for &old_dep in old.depends_on() {
-                if let Some(set) = self.reverse_deps.get_mut(&old_dep) {
-                    set.remove(&cid);
-                }
-            }
-        }
-        for &dep in cell.depends_on() {
-            self.reverse_deps.entry(dep).or_default().insert(cid);
-        }
-        self.snapshot.insert(cid, cell.hash());
-        self.cells.insert(cid, cell);
-    }
-
-    fn record(&self) -> TimelineRecord {
+impl ActiveState {
+    fn record_with_snapshot(&self, snapshot: BTreeMap<CellId, Hash>) -> TimelineRecord {
         TimelineRecord {
             timeline: self.timeline.clone(),
-            snapshot: self.snapshot.clone(),
+            snapshot,
             base_snapshot: self.base_snapshot.clone(),
         }
-    }
-
-    fn ancestors_of(&self, root: CellId) -> BTreeSet<CellId> {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        if let Some(cell) = self.cells.get(&root) {
-            for &dep in cell.depends_on() {
-                if visited.insert(dep) {
-                    queue.push_back(dep);
-                }
-            }
-        }
-        while let Some(curr) = queue.pop_front() {
-            if let Some(cell) = self.cells.get(&curr) {
-                for &dep in cell.depends_on() {
-                    if visited.insert(dep) {
-                        queue.push_back(dep);
-                    }
-                }
-            }
-        }
-        visited
-    }
-
-    fn descendants_of(&self, root: CellId) -> Vec<CellId> {
-        let mut visited = BTreeSet::new();
-        let mut order = Vec::new();
-        let mut queue = VecDeque::new();
-        if let Some(children) = self.reverse_deps.get(&root) {
-            for &child in children {
-                if visited.insert(child) {
-                    queue.push_back(child);
-                }
-            }
-        }
-        while let Some(curr) = queue.pop_front() {
-            order.push(curr);
-            if let Some(children) = self.reverse_deps.get(&curr) {
-                for &child in children {
-                    if visited.insert(child) {
-                        queue.push_back(child);
-                    }
-                }
-            }
-        }
-        order
     }
 }
 
@@ -143,14 +59,14 @@ impl WorkingSet {
 /// Combines:
 /// - A write-once content-addressed BLAKE3 [`BlobStore`] (`<root>/blobs/`),
 /// - A transactional `redb` [`MetadataDb`] (`<root>/meta.redb`),
-/// - A hot in-memory working set for the active timeline's graph structure, and
+/// - A hot in-memory [`CellGraph`] for the active timeline, and
 /// - Turn-scoped auto-dependency tracking, staleness cascades, promotion gates,
 ///   timeline branching/merging, and mark-and-sweep garbage collection.
 pub struct BasisStore {
     root: PathBuf,
     blobs: BlobStore,
     db: MetadataDb,
-    working_set: WorkingSet,
+    active: ActiveState,
     read_set: BTreeSet<CellId>,
 }
 
@@ -200,13 +116,13 @@ impl BasisStore {
             }
         };
 
-        let working_set = load_working_set(&db, &active_name)?;
+        let active = load_active_state(&db, &active_name)?;
 
         Ok(Self {
             root,
             blobs,
             db,
-            working_set,
+            active,
             read_set: BTreeSet::new(),
         })
     }
@@ -226,13 +142,13 @@ impl BasisStore {
     /// Returns metadata for the currently active [`Timeline`].
     #[must_use]
     pub const fn active_timeline(&self) -> &Timeline {
-        &self.working_set.timeline
+        &self.active.timeline
     }
 
     /// Returns a read-only view of the active timeline's cell snapshot (`CellId -> Hash`).
     #[must_use]
     pub const fn active_snapshot(&self) -> &BTreeMap<CellId, Hash> {
-        &self.working_set.snapshot
+        self.active.graph.snapshot()
     }
 
     /// Lists all timeline names currently present in the store.
@@ -267,9 +183,9 @@ impl BasisStore {
     /// dependency read set.
     pub fn get(&mut self, id: CellId) -> Result<Cell, StoreError> {
         let cell = self
-            .working_set
-            .cells
-            .get(&id)
+            .active
+            .graph
+            .get(id)
             .cloned()
             .ok_or(StoreError::CellNotFound(id))?;
         self.read_set.insert(id);
@@ -279,7 +195,7 @@ impl BasisStore {
     /// Reads a cell from the active timeline WITHOUT adding `id` to the turn read set.
     #[must_use]
     pub fn peek(&self, id: CellId) -> Option<&Cell> {
-        self.working_set.cells.get(&id)
+        self.active.graph.get(id)
     }
 
     /// Reads raw payload bytes from the content-addressed blob store.
@@ -287,70 +203,83 @@ impl BasisStore {
         self.blobs.get(hash)
     }
 
-    /// Writes a new `Inferred` cell whose `depends_on` is automatically populated
-    /// from the active turn-scoped read set.
+    /// Writes an `Inferred` cell whose `depends_on` is automatically populated
+    /// from the active turn-scoped read set. If an identical `Verified` cell
+    /// already exists, returns it unchanged without stripping its receipt.
     pub fn put(&mut self, key: Option<String>, payload: &[u8]) -> Result<Cell, StoreError> {
         let deps: Vec<CellId> = self.read_set.iter().copied().collect();
-        self.insert_new_cell(key, payload, Provenance::Inferred, deps)
+        self.put_cell(key, payload, Provenance::Inferred, deps)
     }
 
-    /// Writes a new `Observed` cell (returned from an external read/action).
+    /// Writes an `Observed` cell (returned from an external read/action).
+    /// All IDs in `depends_on` must exist in the active timeline.
     pub fn put_observed(
         &mut self,
         key: Option<String>,
         payload: &[u8],
         depends_on: Vec<CellId>,
     ) -> Result<Cell, StoreError> {
-        self.insert_new_cell(key, payload, Provenance::Observed, depends_on)
+        self.put_cell(key, payload, Provenance::Observed, depends_on)
     }
 
-    /// Writes a new `Asserted` cell (direct human user input).
+    /// Writes an `Asserted` cell (direct human user input).
     pub fn put_asserted(&mut self, key: Option<String>, payload: &[u8]) -> Result<Cell, StoreError> {
-        self.insert_new_cell(key, payload, Provenance::Asserted, Vec::new())
+        self.put_cell(key, payload, Provenance::Asserted, Vec::new())
     }
 
-    fn insert_new_cell(
+    fn put_cell(
         &mut self,
         key: Option<String>,
         payload: &[u8],
         provenance: Provenance,
         depends_on: Vec<CellId>,
     ) -> Result<Cell, StoreError> {
+        for &dep in &depends_on {
+            if !self.active.graph.contains(dep) {
+                return Err(StoreError::CellNotFound(dep));
+            }
+        }
+
         let blob_hash = self.blobs.put(payload)?;
         let cell = Cell::new(key, blob_hash, provenance, depends_on)?;
 
-        // Never silently downgrade an existing Verified cell with identical
-        // payload and dependencies back to Inferred/Observed.
-        if let Some(existing) = self.working_set.cells.get(&cell.id()) {
+        let mut changes = vec![cell.clone()];
+        if let Some(existing) = self.active.graph.get(cell.id()) {
+            // Preserve identical Verified cells instead of silently stripping their receipt.
             if existing.provenance() == Provenance::Verified
                 && existing.payload_ref() == cell.payload_ref()
                 && existing.depends_on() == cell.depends_on()
             {
                 return Ok(existing.clone());
             }
+            // If overwriting an existing cell ID whose payload changed (e.g. after update_observed),
+            // cascade Stale to all downstream dependents atomically.
+            if existing.payload_ref() != cell.payload_ref() {
+                let empty_exclude = BTreeSet::new();
+                changes.extend(self.active.graph.stale_cascade(
+                    &[cell.id()],
+                    false,
+                    &empty_exclude,
+                ));
+            }
         }
 
-        let mut next_record = self.working_set.record();
-        next_record.snapshot.insert(cell.id(), cell.hash());
-
-        self.db
-            .commit_cells_and_timeline(std::slice::from_ref(&cell), &next_record)?;
-        self.working_set.upsert_cell(cell.clone());
+        self.commit_active_cells(changes)?;
         Ok(cell)
     }
 
-    /// Replaces the payload of an existing `Observed` cell (e.g., when a backing file
-    /// or external resource mutates) and cascades [`Provenance::Stale`] to all
-    /// downstream dependents, revoking any attached [`Receipt`]s.
+    /// Replaces the payload of an existing `Observed` cell and cascades
+    /// [`Provenance::Stale`] to all downstream dependents, revoking any attached [`Receipt`]s.
+    /// No-ops cleanly if `new_payload` hashes to the existing payload.
     pub fn update_observed(
         &mut self,
         id: CellId,
         new_payload: &[u8],
     ) -> Result<(Cell, Vec<CellId>), StoreError> {
         let existing = self
-            .working_set
-            .cells
-            .get(&id)
+            .active
+            .graph
+            .get(id)
             .cloned()
             .ok_or(StoreError::CellNotFound(id))?;
 
@@ -362,6 +291,10 @@ impl BasisStore {
         }
 
         let new_blob = self.blobs.put(new_payload)?;
+        if new_blob == existing.payload_ref() {
+            return Ok((existing, Vec::new()));
+        }
+
         let updated = Cell::with_id(
             existing.id(),
             existing.key().map(ToOwned::to_owned),
@@ -370,29 +303,16 @@ impl BasisStore {
             existing.depends_on().to_vec(),
         )?;
 
-        let downstream_ids = self.working_set.descendants_of(id);
-        let mut to_commit = Vec::with_capacity(1 + downstream_ids.len());
-        let mut next_record = self.working_set.record();
+        let empty_exclude = BTreeSet::new();
+        let stale_dependents = self.active.graph.stale_cascade(&[id], false, &empty_exclude);
+        let stale_ids: Vec<CellId> = stale_dependents.iter().map(Cell::id).collect();
 
-        next_record.snapshot.insert(updated.id(), updated.hash());
-        to_commit.push(updated.clone());
+        let mut changes = Vec::with_capacity(1 + stale_dependents.len());
+        changes.push(updated.clone());
+        changes.extend(stale_dependents);
 
-        for &dep_id in &downstream_ids {
-            if let Some(dep_cell) = self.working_set.cells.get(&dep_id) {
-                let stale_cell = dep_cell.invalidated();
-                next_record
-                    .snapshot
-                    .insert(stale_cell.id(), stale_cell.hash());
-                to_commit.push(stale_cell);
-            }
-        }
-
-        self.db.commit_cells_and_timeline(&to_commit, &next_record)?;
-        for cell in to_commit {
-            self.working_set.upsert_cell(cell);
-        }
-
-        Ok((updated, downstream_ids))
+        self.commit_active_cells(changes)?;
+        Ok((updated, stale_ids))
     }
 
     // -----------------------------------------------------------------------
@@ -401,29 +321,20 @@ impl BasisStore {
 
     /// Promotes an `Inferred` or `Observed` cell to [`Provenance::Verified`] using a
     /// validated oracle [`Receipt`].
-    ///
-    /// Rejects promotion if:
-    /// - the cell is not `Inferred` or `Observed` (e.g., already `Stale`),
-    /// - the receipt is invalid or its `input_hash` does not match `cell.hash()`, or
-    /// - any transitive upstream dependency of the cell is currently `Stale`.
     pub fn promote(&mut self, id: CellId, receipt: Receipt) -> Result<Cell, StoreError> {
         let existing = self
-            .working_set
-            .cells
-            .get(&id)
+            .active
+            .graph
+            .get(id)
             .cloned()
             .ok_or(StoreError::CellNotFound(id))?;
 
-        for ancestor_id in self.working_set.ancestors_of(id) {
-            if let Some(ancestor) = self.working_set.cells.get(&ancestor_id) {
-                if ancestor.provenance() == Provenance::Stale {
-                    return Err(StoreError::InvalidPromotion {
-                        id,
-                        provenance: existing.provenance(),
-                        reason: format!("upstream dependency {ancestor_id} is Stale"),
-                    });
-                }
-            }
+        if let Some(stale_ancestor) = self.active.graph.first_stale_ancestor(id) {
+            return Err(StoreError::InvalidPromotion {
+                id,
+                provenance: existing.provenance(),
+                reason: format!("upstream dependency {stale_ancestor} is Stale"),
+            });
         }
 
         let promoted = existing.promoted(receipt).map_err(|err| match err {
@@ -435,12 +346,7 @@ impl BasisStore {
             other => StoreError::Core(other),
         })?;
 
-        let mut next_record = self.working_set.record();
-        next_record.snapshot.insert(promoted.id(), promoted.hash());
-
-        self.db
-            .commit_cells_and_timeline(std::slice::from_ref(&promoted), &next_record)?;
-        self.working_set.upsert_cell(promoted.clone());
+        self.commit_active_cells(vec![promoted.clone()])?;
         Ok(promoted)
     }
 
@@ -449,30 +355,15 @@ impl BasisStore {
     ///
     /// Returns the list of all invalidated [`CellId`]s, starting with `id`.
     pub fn invalidate(&mut self, id: CellId) -> Result<Vec<CellId>, StoreError> {
-        if !self.working_set.cells.contains_key(&id) {
+        if !self.active.graph.contains(id) {
             return Err(StoreError::CellNotFound(id));
         }
 
-        let mut affected = Vec::new();
-        affected.push(id);
-        affected.extend(self.working_set.descendants_of(id));
+        let empty_exclude = BTreeSet::new();
+        let stale_cells = self.active.graph.stale_cascade(&[id], true, &empty_exclude);
+        let affected: Vec<CellId> = stale_cells.iter().map(Cell::id).collect();
 
-        let mut to_commit = Vec::with_capacity(affected.len());
-        let mut next_record = self.working_set.record();
-
-        for &cid in &affected {
-            if let Some(cell) = self.working_set.cells.get(&cid) {
-                let stale = cell.invalidated();
-                next_record.snapshot.insert(stale.id(), stale.hash());
-                to_commit.push(stale);
-            }
-        }
-
-        self.db.commit_cells_and_timeline(&to_commit, &next_record)?;
-        for cell in to_commit {
-            self.working_set.upsert_cell(cell);
-        }
-
+        self.commit_active_cells(stale_cells)?;
         Ok(affected)
     }
 
@@ -480,95 +371,9 @@ impl BasisStore {
     // Graph & text queries
     // -----------------------------------------------------------------------
 
-    /// Executes a [`QueryFilter`] against the active timeline's hot working set.
-    ///
-    /// Graph and key filters run purely in RAM; `text_contains` checks keys first
-    /// and reads payload blobs lazily only for candidate cells passing cheaper filters.
-    /// Returned cells are sorted stably by [`CellId`].
+    /// Executes a [`QueryFilter`] against the active timeline's hot graph.
     pub fn query(&self, filter: &QueryFilter) -> Result<Vec<Cell>, StoreError> {
-        let ancestor_set = match filter.ancestors_of {
-            Some(id) => {
-                if !self.working_set.cells.contains_key(&id) {
-                    return Err(StoreError::CellNotFound(id));
-                }
-                Some(self.working_set.ancestors_of(id))
-            }
-            None => None,
-        };
-
-        let descendant_set = match filter.descendants_of {
-            Some(id) => {
-                if !self.working_set.cells.contains_key(&id) {
-                    return Err(StoreError::CellNotFound(id));
-                }
-                let set: BTreeSet<CellId> =
-                    self.working_set.descendants_of(id).into_iter().collect();
-                Some(set)
-            }
-            None => None,
-        };
-
-        let text_needle = filter
-            .text_contains
-            .as_deref()
-            .map(str::to_ascii_lowercase);
-
-        let mut results = Vec::new();
-
-        for (&cid, cell) in &self.working_set.cells {
-            if let Some(ref set) = ancestor_set {
-                if !set.contains(&cid) {
-                    continue;
-                }
-            }
-            if let Some(ref set) = descendant_set {
-                if !set.contains(&cid) {
-                    continue;
-                }
-            }
-            if let Some(prov) = filter.provenance {
-                if cell.provenance() != prov {
-                    continue;
-                }
-            }
-            if filter.stale_frontier {
-                if cell.provenance() != Provenance::Stale {
-                    continue;
-                }
-                let has_stale_parent = cell.depends_on().iter().any(|dep| {
-                    self.working_set
-                        .cells
-                        .get(dep)
-                        .is_some_and(|c| c.provenance() == Provenance::Stale)
-                });
-                if has_stale_parent {
-                    continue;
-                }
-            }
-            if let Some(ref prefix) = filter.key_prefix {
-                match cell.key() {
-                    Some(k) if k.starts_with(prefix.as_str()) => {}
-                    _ => continue,
-                }
-            }
-            if let Some(ref needle) = text_needle {
-                let key_matched = cell
-                    .key()
-                    .is_some_and(|k| k.to_ascii_lowercase().contains(needle.as_str()));
-                if !key_matched {
-                    let payload = self.blobs.get(cell.payload_ref())?;
-                    let payload_lower = String::from_utf8_lossy(&payload).to_ascii_lowercase();
-                    if !payload_lower.contains(needle.as_str()) {
-                        continue;
-                    }
-                }
-            }
-
-            results.push(cell.clone());
-        }
-
-        // BTreeMap iteration is already stably sorted by CellId.
-        Ok(results)
+        execute_query(&self.active.graph, &self.blobs, filter)
     }
 
     // -----------------------------------------------------------------------
@@ -578,17 +383,10 @@ impl BasisStore {
     /// Clones the active timeline's hot snapshot into a new child branch `name`,
     /// decrementing `max_fork_depth` and inheriting remaining budget.
     pub fn fork(&mut self, name: impl Into<String>) -> Result<Timeline, StoreError> {
-        let parent = &self.working_set.timeline;
-        let max_child_depth = parent.capabilities().max_fork_depth.saturating_sub(1);
+        let parent = &self.active.timeline;
         let mut child_caps = parent.capabilities().clone();
-        child_caps.max_fork_depth = max_child_depth;
-
-        let child_budget = BudgetLimits {
-            max_tokens: parent.budget().remaining_tokens(),
-            max_usd_cents: parent.budget().remaining_usd_cents(),
-            max_wall_secs: parent.budget().remaining_wall_secs(),
-            max_turns: parent.budget().remaining_turns(),
-        };
+        child_caps.max_fork_depth = child_caps.max_fork_depth.saturating_sub(1);
+        let child_budget = parent.budget().remaining();
 
         self.fork_attenuated(name, &child_caps, child_budget)
     }
@@ -606,37 +404,38 @@ impl BasisStore {
         }
 
         let child_timeline =
-            self.working_set
+            self.active
                 .timeline
                 .spawn_child(name, requested_caps, requested_budget)?;
 
+        let snapshot = self.active.graph.snapshot().clone();
         let record = TimelineRecord {
             timeline: child_timeline.clone(),
-            snapshot: self.working_set.snapshot.clone(),
-            base_snapshot: self.working_set.snapshot.clone(),
+            base_snapshot: snapshot.clone(),
+            snapshot,
         };
-        self.db.put_timeline(&record)?;
+        self.db.commit(&[], &[&record])?;
         Ok(child_timeline)
     }
 
-    /// Switches the active timeline to `name`, loading its hot working set into RAM
+    /// Switches the active timeline to `name`, loading its hot graph into RAM
     /// and resetting the turn-scoped read set to prevent cross-timeline leaks.
     pub fn checkout(&mut self, name: &str) -> Result<&Timeline, StoreError> {
-        if self.working_set.timeline.name() == name {
-            return Ok(&self.working_set.timeline);
+        if self.active.timeline.name() == name {
+            return Ok(&self.active.timeline);
         }
 
-        let next_working_set = load_working_set(&self.db, name)?;
+        let next_active = load_active_state(&self.db, name)?;
         self.db.set_active_timeline_name(name)?;
-        self.working_set = next_working_set;
+        self.active = next_active;
         self.read_set.clear();
-        Ok(&self.working_set.timeline)
+        Ok(&self.active.timeline)
     }
 
     /// Drops a non-active timeline (e.g., an unmerged fork). Its orphaned cells and
     /// unreferenced blobs will be reclaimed on the next [`BasisStore::gc`] pass.
     pub fn drop_timeline(&mut self, name: &str) -> Result<(), StoreError> {
-        if self.working_set.timeline.name() == name {
+        if self.active.timeline.name() == name {
             return Err(StoreError::CannotDropActiveTimeline(name.to_owned()));
         }
         let existed = self.db.delete_timeline(name)?;
@@ -647,12 +446,6 @@ impl BasisStore {
     }
 
     /// Merges child `branch` into the currently active parent timeline.
-    ///
-    /// Enforces promotion gates:
-    /// - Rejects if any branch-changed cell was also modified/invalidated on the parent since fork.
-    /// - Rejects if any changed cell on `branch` is `Stale` or depends transitively on a `Stale` or parent-drifted cell.
-    /// - Rejects if `branch` has changed cells without any `Verified` target cell.
-    /// - Rejects if any changed `Inferred` cell is not an ancestor of a changed `Verified` cell.
     pub fn merge(&mut self, branch: &str) -> Result<MergeReport, StoreError> {
         self.merge_impl(branch, None)
     }
@@ -678,7 +471,7 @@ impl BasisStore {
             .get_timeline(branch)?
             .ok_or_else(|| StoreError::TimelineNotFound(branch.to_owned()))?;
 
-        let active_name = self.working_set.timeline.name().to_owned();
+        let active_name = self.active.timeline.name().to_owned();
         if branch_record.timeline.parent() != Some(active_name.as_str()) {
             return Err(StoreError::InvalidMergeTarget {
                 branch: branch.to_owned(),
@@ -688,207 +481,37 @@ impl BasisStore {
 
         let branch_cells = self.db.load_snapshot_cells(&branch_record.snapshot)?;
 
-        // 3-way diff: identify cells added or modified on `branch` since its base snapshot.
-        let changed_ids: Vec<CellId> = branch_record
-            .snapshot
-            .iter()
-            .filter_map(|(&cid, &b_hash)| {
-                if branch_record.base_snapshot.get(&cid) != Some(&b_hash) {
-                    Some(cid)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let changed_set: BTreeSet<CellId> = changed_ids.iter().copied().collect();
+        let plan = plan_merge(
+            branch,
+            &active_name,
+            &branch_record.base_snapshot,
+            &branch_record.snapshot,
+            &branch_cells,
+            &self.active.graph,
+            required_targets,
+        )?;
 
-        // Check every changed cell for 3-way conflict, staleness, or stale/drifted dependencies.
-        for &cid in &changed_ids {
-            let base_hash = branch_record.base_snapshot.get(&cid).copied();
-            let parent_hash = self.working_set.snapshot.get(&cid).copied();
-            let branch_hash = branch_record.snapshot.get(&cid).copied();
+        let mut all_working_updates = Vec::with_capacity(
+            plan.branch_cells_to_apply.len() + plan.parent_cells_to_invalidate.len(),
+        );
+        all_working_updates.extend(plan.branch_cells_to_apply);
+        all_working_updates.extend(plan.parent_cells_to_invalidate.iter().cloned());
 
-            if parent_hash != base_hash && parent_hash != branch_hash {
-                return Err(StoreError::MergeGateFailed {
-                    branch: branch.to_owned(),
-                    reason: format!(
-                        "conflict on cell {cid}: modified on both branch '{branch}' and parent '{active_name}' since fork"
-                    ),
-                });
-            }
-
-            let cell = branch_cells
-                .get(&cid)
-                .ok_or(StoreError::CellNotFound(cid))?;
-            if cell.provenance() == Provenance::Stale {
-                // Reject branch-created cells that became Stale. Inherited pre-fork cells
-                // invalidated by a branch edit may propagate Stale to parent, provided no
-                // merged target or non-Stale cell depends on them and a Verified target exists.
-                if !branch_record.base_snapshot.contains_key(&cid) {
-                    return Err(StoreError::MergeGateFailed {
-                        branch: branch.to_owned(),
-                        reason: format!("branch-created cell {cid} is Stale"),
-                    });
-                }
-                continue;
-            }
-            if let Some(bad_dep_reason) = check_merge_dependencies(
-                cid,
-                &changed_set,
-                &branch_record.base_snapshot,
-                &branch_cells,
-                &self.working_set.snapshot,
-                &self.working_set.cells,
-            ) {
-                return Err(StoreError::MergeGateFailed {
-                    branch: branch.to_owned(),
-                    reason: format!("cell {cid} {bad_dep_reason}"),
-                });
-            }
-        }
-
-        // Enforce explicit target checks if provided.
-        if let Some(targets) = required_targets {
-            if targets.is_empty() {
-                return Err(StoreError::MergeGateFailed {
-                    branch: branch.to_owned(),
-                    reason: "required_targets must not be empty".to_owned(),
-                });
-            }
-
-            for &target_id in targets {
-                let target_cell = branch_cells.get(&target_id).ok_or_else(|| {
-                    StoreError::MergeGateFailed {
-                        branch: branch.to_owned(),
-                        reason: format!("required target cell {target_id} not found on branch"),
-                    }
-                })?;
-
-                if target_cell.provenance() != Provenance::Verified {
-                    return Err(StoreError::MergeGateFailed {
-                        branch: branch.to_owned(),
-                        reason: format!(
-                            "required target cell {target_id} has provenance {} (expected Verified)",
-                            target_cell.provenance()
-                        ),
-                    });
-                }
-
-                if let Some(bad_dep_reason) = check_merge_dependencies(
-                    target_id,
-                    &changed_set,
-                    &branch_record.base_snapshot,
-                    &branch_cells,
-                    &self.working_set.snapshot,
-                    &self.working_set.cells,
-                ) {
-                    return Err(StoreError::MergeGateFailed {
-                        branch: branch.to_owned(),
-                        reason: format!("required target cell {target_id} {bad_dep_reason}"),
-                    });
-                }
-            }
-        }
-
-        // Baseline coverage gate runs on EVERY merge with changed cells so unverified
-        // Inferred siblings can never slip through via `merge_with_targets`.
-        if !changed_ids.is_empty() {
-            let verified_changed: Vec<CellId> = changed_ids
-                .iter()
-                .copied()
-                .filter(|cid| {
-                    branch_cells
-                        .get(cid)
-                        .is_some_and(|c| c.provenance() == Provenance::Verified)
-                })
-                .collect();
-
-            if verified_changed.is_empty() {
-                return Err(StoreError::MergeGateFailed {
-                    branch: branch.to_owned(),
-                    reason: "branch has unverified changes and no Verified target cells".to_owned(),
-                });
-            }
-
-            let verified_ancestors = collect_branch_ancestors(&verified_changed, &branch_cells);
-            for &cid in &changed_ids {
-                if let Some(cell) = branch_cells.get(&cid) {
-                    if cell.provenance() == Provenance::Inferred
-                        && !verified_ancestors.contains(&cid)
-                    {
-                        return Err(StoreError::MergeGateFailed {
-                            branch: branch.to_owned(),
-                            reason: format!(
-                                "changed Inferred cell {cid} is not Verified and not covered by a Verified target"
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Determine if any existing parent cell had its payload replaced or became Stale
-        // so unmerged parent-only dependents cascade to Stale as well.
-        let mut parent_stale_roots = Vec::new();
-        for &cid in &changed_ids {
-            if let (Some(old_parent), Some(new_branch)) =
-                (self.working_set.cells.get(&cid), branch_cells.get(&cid))
-            {
-                if old_parent.payload_ref() != new_branch.payload_ref()
-                    || (old_parent.provenance() != Provenance::Stale
-                        && new_branch.provenance() == Provenance::Stale)
-                {
-                    parent_stale_roots.push(cid);
-                }
-            }
-        }
-
-        let mut invalidated_parent_cells = Vec::new();
-        let mut invalidated_seen = BTreeSet::new();
-        for root in parent_stale_roots {
-            for dep in self.working_set.descendants_of(root) {
-                if !changed_set.contains(&dep) && invalidated_seen.insert(dep) {
-                    invalidated_parent_cells.push(dep);
-                }
-            }
-        }
-
-        let mut next_parent_record = self.working_set.record();
-        let mut cells_to_commit = Vec::new();
-        let mut working_updates = Vec::new();
-
-        // Merged branch cells are already persisted in CELLS_TABLE; only newly
-        // invalidated parent cells need to be written to CELLS_TABLE.
-        for &cid in &changed_ids {
-            if let Some(cell) = branch_cells.get(&cid) {
-                next_parent_record.snapshot.insert(cid, cell.hash());
-                working_updates.push(cell.clone());
-            }
-        }
-
-        for &stale_id in &invalidated_parent_cells {
-            if let Some(parent_cell) = self.working_set.cells.get(&stale_id) {
-                let stale_cell = parent_cell.invalidated();
-                next_parent_record
-                    .snapshot
-                    .insert(stale_cell.id(), stale_cell.hash());
-                cells_to_commit.push(stale_cell.clone());
-                working_updates.push(stale_cell);
-            }
-        }
-
-        // Advance branch's base_snapshot so subsequent merges only consider new branch changes.
+        let next_parent_snapshot = self.active.graph.preview_snapshot(&all_working_updates);
+        let next_parent_record = self.active.record_with_snapshot(next_parent_snapshot);
         branch_record.base_snapshot = branch_record.snapshot.clone();
 
-        self.db
-            .commit_merge(&cells_to_commit, &next_parent_record, &branch_record)?;
-        for cell in working_updates {
-            self.working_set.upsert_cell(cell);
-        }
+        // Branch cells are already persisted in CELLS_TABLE; persist only newly
+        // invalidated parent cells plus both updated timeline records atomically.
+        self.db.commit(
+            &plan.parent_cells_to_invalidate,
+            &[&next_parent_record, &branch_record],
+        )?;
+        self.active.graph.apply_changes(all_working_updates);
 
         Ok(MergeReport {
-            merged_cells: changed_ids,
-            invalidated_parent_cells,
+            merged_cells: plan.merged_ids,
+            invalidated_parent_cells: plan.invalidated_parent_ids,
         })
     }
 
@@ -905,8 +528,8 @@ impl BasisStore {
         }
         let snap = AuditSnapshot {
             name,
-            timeline_name: self.working_set.timeline.name().to_owned(),
-            snapshot: self.working_set.snapshot.clone(),
+            timeline_name: self.active.timeline.name().to_owned(),
+            snapshot: self.active.graph.snapshot().clone(),
         };
         self.db.put_audit_snapshot(&snap)
     }
@@ -917,7 +540,7 @@ impl BasisStore {
     }
 
     /// Sweeps orphaned cell versions and unreferenced blobs not reachable from any
-    /// active/existing timeline or pinned audit snapshot.
+    /// existing timeline or pinned audit snapshot.
     pub fn gc(&mut self) -> Result<GcReport, StoreError> {
         let mut live_cell_hashes = BTreeSet::new();
 
@@ -928,14 +551,9 @@ impl BasisStore {
             live_cell_hashes.extend(audit.snapshot.values().copied());
         }
 
-        let mut live_blob_hashes = BTreeSet::new();
-        for &cell_hash in &live_cell_hashes {
-            if let Some(cell) = self.db.get_cell_by_hash(cell_hash)? {
-                live_blob_hashes.insert(cell.payload_ref());
-            }
-        }
-
-        let (swept_cells, retained_cells) = self.db.sweep_unreferenced_cells(&live_cell_hashes)?;
+        let (live_blob_hashes, swept_cells, retained_cells) = self
+            .db
+            .collect_live_blobs_and_sweep_cells(&live_cell_hashes)?;
 
         let all_blobs = self.blobs.list_all()?;
         let mut swept_blobs = 0usize;
@@ -955,110 +573,26 @@ impl BasisStore {
             retained_blobs,
         })
     }
+
+    /// Single atomic DB-before-RAM commit funnel for all active-timeline mutations.
+    fn commit_active_cells(&mut self, cells: Vec<Cell>) -> Result<(), StoreError> {
+        let next_snapshot = self.active.graph.preview_snapshot(&cells);
+        let next_record = self.active.record_with_snapshot(next_snapshot);
+        self.db.commit(&cells, &[&next_record])?;
+        self.active.graph.apply_changes(cells);
+        Ok(())
+    }
 }
 
-fn load_working_set(db: &MetadataDb, timeline_name: &str) -> Result<WorkingSet, StoreError> {
+fn load_active_state(db: &MetadataDb, timeline_name: &str) -> Result<ActiveState, StoreError> {
     let record = db
         .get_timeline(timeline_name)?
         .ok_or_else(|| StoreError::TimelineNotFound(timeline_name.to_owned()))?;
     let cells = db.load_snapshot_cells(&record.snapshot)?;
 
-    Ok(WorkingSet::from_loaded(
-        record.timeline,
-        record.snapshot,
-        record.base_snapshot,
-        cells,
-    ))
-}
-
-fn check_merge_dependencies(
-    root: CellId,
-    changed_set: &BTreeSet<CellId>,
-    base_snapshot: &BTreeMap<CellId, Hash>,
-    branch_cells: &BTreeMap<CellId, Cell>,
-    parent_snapshot: &BTreeMap<CellId, Hash>,
-    parent_cells: &BTreeMap<CellId, Cell>,
-) -> Option<String> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-
-    if let Some(root_cell) = branch_cells.get(&root) {
-        for &dep in root_cell.depends_on() {
-            if visited.insert(dep) {
-                queue.push_back(dep);
-            }
-        }
-    }
-
-    while let Some(dep_id) = queue.pop_front() {
-        let effective = if changed_set.contains(&dep_id) {
-            branch_cells.get(&dep_id)
-        } else {
-            if let (Some(&base_hash), Some(&parent_hash)) =
-                (base_snapshot.get(&dep_id), parent_snapshot.get(&dep_id))
-            {
-                if base_hash != parent_hash {
-                    if let Some(parent_cell) = parent_cells.get(&dep_id) {
-                        if parent_cell.provenance() == Provenance::Stale {
-                            return Some(format!("depends on Stale cell {dep_id} on parent"));
-                        }
-                        if branch_cells
-                            .get(&dep_id)
-                            .is_some_and(|b| b.payload_ref() != parent_cell.payload_ref())
-                        {
-                            return Some(format!(
-                                "depends on upstream cell {dep_id} whose payload mutated on parent since fork"
-                            ));
-                        }
-                    }
-                }
-            }
-            parent_cells
-                .get(&dep_id)
-                .or_else(|| branch_cells.get(&dep_id))
-        };
-
-        if let Some(dep_cell) = effective {
-            if dep_cell.provenance() == Provenance::Stale {
-                return Some(format!("depends on Stale cell {dep_id}"));
-            }
-            for &next_dep in dep_cell.depends_on() {
-                if visited.insert(next_dep) {
-                    queue.push_back(next_dep);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn collect_branch_ancestors(
-    roots: &[CellId],
-    branch_cells: &BTreeMap<CellId, Cell>,
-) -> BTreeSet<CellId> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-
-    for &root in roots {
-        if let Some(cell) = branch_cells.get(&root) {
-            for &dep in cell.depends_on() {
-                if visited.insert(dep) {
-                    queue.push_back(dep);
-                }
-            }
-        }
-    }
-
-    while let Some(curr) = queue.pop_front() {
-        if let Some(cell) = branch_cells.get(&curr) {
-            for &dep in cell.depends_on() {
-                if visited.insert(dep) {
-                    queue.push_back(dep);
-                }
-            }
-        }
-    }
-
-    visited
+    Ok(ActiveState {
+        timeline: record.timeline,
+        base_snapshot: record.base_snapshot,
+        graph: CellGraph::from_loaded(record.snapshot, cells),
+    })
 }

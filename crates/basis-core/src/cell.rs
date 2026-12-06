@@ -68,26 +68,76 @@ impl Receipt {
     }
 }
 
+/// Internal algebraic state making `(Provenance, Option<Receipt>)` illegal
+/// combinations unrepresentable at compile time:
+/// - Only `Verified` holds a `Receipt`.
+/// - `Stale`, `Inferred`, `Observed`, and `Asserted` structurally cannot carry a `Receipt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EpistemicState {
+    Inferred,
+    Observed,
+    Asserted,
+    Verified(Receipt),
+    Stale,
+}
+
+impl EpistemicState {
+    const fn provenance(&self) -> Provenance {
+        match self {
+            Self::Inferred => Provenance::Inferred,
+            Self::Observed => Provenance::Observed,
+            Self::Asserted => Provenance::Asserted,
+            Self::Verified(_) => Provenance::Verified,
+            Self::Stale => Provenance::Stale,
+        }
+    }
+
+    const fn receipt(&self) -> Option<&Receipt> {
+        match self {
+            Self::Verified(receipt) => Some(receipt),
+            Self::Inferred | Self::Observed | Self::Asserted | Self::Stale => None,
+        }
+    }
+
+    fn from_parts(provenance: Provenance, receipt: Option<Receipt>) -> Result<Self, CoreError> {
+        match (provenance, receipt) {
+            (Provenance::Verified, None) => Err(CoreError::InvalidCell(
+                "Verified cell must carry an oracle receipt".to_owned(),
+            )),
+            (Provenance::Verified, Some(receipt)) => {
+                receipt.validate()?;
+                Ok(Self::Verified(receipt))
+            }
+            (other, Some(_)) => Err(CoreError::InvalidCell(format!(
+                "non-Verified cell ({other}) must not carry an oracle receipt"
+            ))),
+            (Provenance::Inferred, None) => Ok(Self::Inferred),
+            (Provenance::Observed, None) => Ok(Self::Observed),
+            (Provenance::Asserted, None) => Ok(Self::Asserted),
+            (Provenance::Stale, None) => Ok(Self::Stale),
+        }
+    }
+}
+
 /// Content-addressed epistemic cell in the Basis state graph.
 ///
-/// Fields are accessed via getters and mutated only through checked methods so
-/// kernel truth invariants cannot be bypassed:
-/// - A `Verified` cell always carries a valid [`Receipt`].
-/// - Non-`Verified` cells (including `Stale`) never carry a [`Receipt`].
+/// Illegal `(Provenance, Option<Receipt>)` combinations are structurally
+/// unrepresentable via the internal `EpistemicState` sum type:
+/// - A `Verified` cell always carries a validated [`Receipt`].
+/// - Non-`Verified` cells (including `Stale`) cannot carry a [`Receipt`].
 /// - `hash` is always the deterministic BLAKE3 digest of the cell's fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawCell")]
+#[serde(try_from = "RawCell", into = "RawCell")]
 pub struct Cell {
     id: CellId,
     hash: Hash,
     key: Option<String>,
     payload_ref: BlobHash,
-    provenance: Provenance,
+    state: EpistemicState,
     depends_on: Vec<CellId>,
-    receipt: Option<Receipt>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct RawCell {
     id: CellId,
     hash: Hash,
@@ -98,18 +148,40 @@ struct RawCell {
     receipt: Option<Receipt>,
 }
 
+impl From<Cell> for RawCell {
+    fn from(cell: Cell) -> Self {
+        let provenance = cell.state.provenance();
+        let receipt = match cell.state {
+            EpistemicState::Verified(r) => Some(r),
+            EpistemicState::Inferred
+            | EpistemicState::Observed
+            | EpistemicState::Asserted
+            | EpistemicState::Stale => None,
+        };
+        Self {
+            id: cell.id,
+            hash: cell.hash,
+            key: cell.key,
+            payload_ref: cell.payload_ref,
+            provenance,
+            depends_on: cell.depends_on,
+            receipt,
+        }
+    }
+}
+
 impl TryFrom<RawCell> for Cell {
     type Error = CoreError;
 
     fn try_from(raw: RawCell) -> Result<Self, Self::Error> {
+        let state = EpistemicState::from_parts(raw.provenance, raw.receipt)?;
         let cell = Self {
             id: raw.id,
             hash: raw.hash,
             key: raw.key,
             payload_ref: raw.payload_ref,
-            provenance: raw.provenance,
+            state,
             depends_on: raw.depends_on,
-            receipt: raw.receipt,
         };
         cell.validate()?;
         Ok(cell)
@@ -147,16 +219,20 @@ impl Cell {
         provenance: Provenance,
         depends_on: Vec<CellId>,
     ) -> Result<Self, CoreError> {
-        if provenance == Provenance::Verified {
-            return Err(CoreError::UnverifiedPromotion);
-        }
+        let state = match provenance {
+            Provenance::Verified => return Err(CoreError::UnverifiedPromotion),
+            Provenance::Inferred => EpistemicState::Inferred,
+            Provenance::Observed => EpistemicState::Observed,
+            Provenance::Asserted => EpistemicState::Asserted,
+            Provenance::Stale => EpistemicState::Stale,
+        };
 
         let canonical_deps = canonicalize_deps(depends_on);
         let hash = compute_cell_hash(
             id,
             key.as_deref(),
             payload_ref,
-            provenance,
+            state.provenance(),
             &canonical_deps,
             None,
         );
@@ -166,9 +242,8 @@ impl Cell {
             hash,
             key,
             payload_ref,
-            provenance,
+            state,
             depends_on: canonical_deps,
-            receipt: None,
         })
     }
 
@@ -199,7 +274,7 @@ impl Cell {
     /// Returns the cell's current [`Provenance`].
     #[must_use]
     pub const fn provenance(&self) -> Provenance {
-        self.provenance
+        self.state.provenance()
     }
 
     /// Returns the canonically sorted, deduplicated dependency list.
@@ -211,7 +286,7 @@ impl Cell {
     /// Returns the attached oracle [`Receipt`], if this cell is [`Provenance::Verified`].
     #[must_use]
     pub const fn receipt(&self) -> Option<&Receipt> {
-        self.receipt.as_ref()
+        self.state.receipt()
     }
 
     /// Recomputes the deterministic BLAKE3 content hash from this cell's fields.
@@ -221,9 +296,9 @@ impl Cell {
             self.id,
             self.key.as_deref(),
             self.payload_ref,
-            self.provenance,
+            self.state.provenance(),
             &self.depends_on,
-            self.receipt.as_ref(),
+            self.state.receipt(),
         )
     }
 
@@ -232,23 +307,23 @@ impl Cell {
     /// updating its content hash.
     pub fn promote(&mut self, receipt: Receipt) -> Result<(), CoreError> {
         receipt.validate()?;
-        if !matches!(self.provenance, Provenance::Inferred | Provenance::Observed) {
+        let current = self.state.provenance();
+        if !matches!(self.state, EpistemicState::Inferred | EpistemicState::Observed) {
             return Err(CoreError::InvalidPromotion {
-                provenance: self.provenance,
+                provenance: current,
                 reason: "only Inferred or Observed cells may be promoted to Verified".to_owned(),
             });
         }
         if receipt.input_hash != self.hash {
             return Err(CoreError::InvalidPromotion {
-                provenance: self.provenance,
+                provenance: current,
                 reason: format!(
                     "receipt input_hash {} does not match cell hash {}",
                     receipt.input_hash, self.hash
                 ),
             });
         }
-        self.provenance = Provenance::Verified;
-        self.receipt = Some(receipt);
+        self.state = EpistemicState::Verified(receipt);
         self.hash = self.compute_hash();
         Ok(())
     }
@@ -263,10 +338,15 @@ impl Cell {
     /// Marks this cell [`Provenance::Stale`], revoking any attached [`Receipt`] and
     /// updating its content hash. Returns the revoked receipt if one was present.
     pub fn mark_stale(&mut self) -> Option<Receipt> {
-        let revoked = self.receipt.take();
-        self.provenance = Provenance::Stale;
+        let prev = std::mem::replace(&mut self.state, EpistemicState::Stale);
         self.hash = self.compute_hash();
-        revoked
+        match prev {
+            EpistemicState::Verified(receipt) => Some(receipt),
+            EpistemicState::Inferred
+            | EpistemicState::Observed
+            | EpistemicState::Asserted
+            | EpistemicState::Stale => None,
+        }
     }
 
     /// Returns an invalidated copy of this cell marked [`Provenance::Stale`] with no [`Receipt`].
@@ -279,21 +359,8 @@ impl Cell {
 
     /// Verifies all structural and truth invariants on this cell.
     pub fn validate(&self) -> Result<(), CoreError> {
-        match (self.provenance, &self.receipt) {
-            (Provenance::Verified, None) => {
-                return Err(CoreError::InvalidCell(
-                    "Verified cell must carry an oracle receipt".to_owned(),
-                ));
-            }
-            (Provenance::Verified, Some(receipt)) => {
-                receipt.validate()?;
-            }
-            (other, Some(_)) => {
-                return Err(CoreError::InvalidCell(format!(
-                    "non-Verified cell ({other}) must not carry an oracle receipt"
-                )));
-            }
-            (_, None) => {}
+        if let EpistemicState::Verified(ref receipt) = self.state {
+            receipt.validate()?;
         }
 
         if !is_strictly_sorted(&self.depends_on) {

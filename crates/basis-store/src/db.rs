@@ -82,69 +82,32 @@ impl MetadataDb {
         Ok(())
     }
 
-    /// Atomically writes one or more cell versions and an updated timeline record
-    /// in a single `redb` transaction.
-    pub fn commit_cells_and_timeline(
+    /// Atomically writes zero or more immutable cell versions and one or more
+    /// timeline records in a single `redb` transaction.
+    pub fn commit(
         &self,
         cells: &[Cell],
-        timeline_record: &TimelineRecord,
+        timelines: &[&TimelineRecord],
     ) -> Result<(), StoreError> {
-        let encoded_timeline = serde_json::to_vec(timeline_record)?;
         let mut encoded_cells = Vec::with_capacity(cells.len());
         for cell in cells {
             encoded_cells.push((cell.hash(), serde_json::to_vec(cell)?));
+        }
+        let mut encoded_timelines = Vec::with_capacity(timelines.len());
+        for record in timelines {
+            encoded_timelines.push((record.timeline.name(), serde_json::to_vec(record)?));
         }
 
         let write_txn = self.db.begin_write()?;
         {
             let mut cells_table = write_txn.open_table(CELLS_TABLE)?;
-            for (hash, cell_bytes) in &encoded_cells {
-                cells_table.insert(hash.as_bytes(), cell_bytes.as_slice())?;
+            for (hash, bytes) in &encoded_cells {
+                cells_table.insert(hash.as_bytes(), bytes.as_slice())?;
             }
-            let mut timelines = write_txn.open_table(TIMELINES_TABLE)?;
-            timelines.insert(timeline_record.timeline.name(), encoded_timeline.as_slice())?;
-        }
-        write_txn.commit()?;
-        Ok(())
-    }
-
-    /// Atomically commits a merge: writes any newly invalidated parent cells,
-    /// updates the parent timeline record, and advances the merged branch's
-    /// `base_snapshot` in one `redb` transaction.
-    pub fn commit_merge(
-        &self,
-        cells: &[Cell],
-        parent_record: &TimelineRecord,
-        branch_record: &TimelineRecord,
-    ) -> Result<(), StoreError> {
-        let encoded_parent = serde_json::to_vec(parent_record)?;
-        let encoded_branch = serde_json::to_vec(branch_record)?;
-        let mut encoded_cells = Vec::with_capacity(cells.len());
-        for cell in cells {
-            encoded_cells.push((cell.hash(), serde_json::to_vec(cell)?));
-        }
-
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut cells_table = write_txn.open_table(CELLS_TABLE)?;
-            for (hash, cell_bytes) in &encoded_cells {
-                cells_table.insert(hash.as_bytes(), cell_bytes.as_slice())?;
+            let mut timelines_table = write_txn.open_table(TIMELINES_TABLE)?;
+            for (name, bytes) in &encoded_timelines {
+                timelines_table.insert(*name, bytes.as_slice())?;
             }
-            let mut timelines = write_txn.open_table(TIMELINES_TABLE)?;
-            timelines.insert(parent_record.timeline.name(), encoded_parent.as_slice())?;
-            timelines.insert(branch_record.timeline.name(), encoded_branch.as_slice())?;
-        }
-        write_txn.commit()?;
-        Ok(())
-    }
-
-    /// Atomically writes a timeline record (e.g. for `fork()`).
-    pub fn put_timeline(&self, record: &TimelineRecord) -> Result<(), StoreError> {
-        let encoded = serde_json::to_vec(record)?;
-        let write_txn = self.db.begin_write()?;
-        {
-            let mut timelines = write_txn.open_table(TIMELINES_TABLE)?;
-            timelines.insert(record.timeline.name(), encoded.as_slice())?;
         }
         write_txn.commit()?;
         Ok(())
@@ -195,17 +158,6 @@ impl MetadataDb {
             records.push(record);
         }
         Ok(records)
-    }
-
-    /// Loads an immutable cell version by its content [`Hash`].
-    pub fn get_cell_by_hash(&self, hash: Hash) -> Result<Option<Cell>, StoreError> {
-        let read_txn = self.db.begin_read()?;
-        let cells = read_txn.open_table(CELLS_TABLE)?;
-        let Some(guard) = cells.get(hash.as_bytes())? else {
-            return Ok(None);
-        };
-        let cell: Cell = serde_json::from_slice(guard.value())?;
-        Ok(Some(cell))
     }
 
     /// Loads all cells referenced by `snapshot` in a single read transaction.
@@ -265,20 +217,25 @@ impl MetadataDb {
         Ok(out)
     }
 
-    /// Deletes any cell version not in `live_cell_hashes` and returns `(swept, retained)`.
-    pub fn sweep_unreferenced_cells(
+    /// Collects live payload hashes for `live_cell_hashes` and sweeps any unreferenced
+    /// cell versions from `CELLS_TABLE`, returning `(live_blobs, swept_cells, retained_cells)`.
+    pub fn collect_live_blobs_and_sweep_cells(
         &self,
         live_cell_hashes: &BTreeSet<Hash>,
-    ) -> Result<(usize, usize), StoreError> {
+    ) -> Result<(BTreeSet<basis_core::BlobHash>, usize, usize), StoreError> {
+        let mut live_blobs = BTreeSet::new();
         let mut to_remove = Vec::new();
         let mut retained = 0usize;
+
         {
             let read_txn = self.db.begin_read()?;
             let cells = read_txn.open_table(CELLS_TABLE)?;
             for entry in cells.iter()? {
-                let (key_guard, _) = entry?;
+                let (key_guard, val_guard) = entry?;
                 let hash = Hash::from_bytes(*key_guard.value());
                 if live_cell_hashes.contains(&hash) {
+                    let cell: Cell = serde_json::from_slice(val_guard.value())?;
+                    live_blobs.insert(cell.payload_ref());
                     retained += 1;
                 } else {
                     to_remove.push(hash);
@@ -298,6 +255,6 @@ impl MetadataDb {
             write_txn.commit()?;
         }
 
-        Ok((swept, retained))
+        Ok((live_blobs, swept, retained))
     }
 }

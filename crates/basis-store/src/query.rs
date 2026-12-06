@@ -1,7 +1,13 @@
-use basis_core::{CellId, Provenance};
+use std::collections::BTreeSet;
+
+use basis_core::{Cell, CellId, Provenance};
 use serde::{Deserialize, Serialize};
 
-/// Filter predicate for graph and index queries against the active timeline.
+use crate::blob::BlobStore;
+use crate::graph::CellGraph;
+use crate::StoreError;
+
+/// Filter predicate for graph and text queries against the active timeline.
 ///
 /// All specified fields are combined with logical AND. Results are always
 /// returned sorted stably by [`CellId`].
@@ -18,7 +24,7 @@ pub struct QueryFilter {
     pub stale_frontier: bool,
     /// Match cells whose `key` starts with this prefix.
     pub key_prefix: Option<String>,
-    /// Case-insensitive substring match against the cell's key or UTF-8 payload.
+    /// ASCII case-insensitive substring match against the cell's key or UTF-8 payload.
     pub text_contains: Option<String>,
 }
 
@@ -74,7 +80,7 @@ impl QueryFilter {
         }
     }
 
-    /// Matches cells whose key or UTF-8 payload contains `needle` (case-insensitive).
+    /// Matches cells whose key or UTF-8 payload contains `needle` (ASCII case-insensitive).
     #[must_use]
     pub fn text_contains(needle: impl Into<String>) -> Self {
         Self {
@@ -82,4 +88,93 @@ impl QueryFilter {
             ..Self::default()
         }
     }
+}
+
+/// Executes `filter` against the active timeline's hot [`CellGraph`], reading
+/// payload blobs lazily only for `text_contains` candidates whose keys do not match.
+pub(crate) fn execute_query(
+    graph: &CellGraph,
+    blobs: &BlobStore,
+    filter: &QueryFilter,
+) -> Result<Vec<Cell>, StoreError> {
+    let ancestor_set = match filter.ancestors_of {
+        Some(id) => {
+            if !graph.contains(id) {
+                return Err(StoreError::CellNotFound(id));
+            }
+            Some(graph.ancestors_of(id))
+        }
+        None => None,
+    };
+
+    let descendant_set = match filter.descendants_of {
+        Some(id) => {
+            if !graph.contains(id) {
+                return Err(StoreError::CellNotFound(id));
+            }
+            let set: BTreeSet<CellId> = graph.descendants_of(id).into_iter().collect();
+            Some(set)
+        }
+        None => None,
+    };
+
+    let text_needle = filter
+        .text_contains
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+
+    let mut results = Vec::new();
+
+    for (&cid, cell) in graph.cells() {
+        if let Some(ref set) = ancestor_set {
+            if !set.contains(&cid) {
+                continue;
+            }
+        }
+        if let Some(ref set) = descendant_set {
+            if !set.contains(&cid) {
+                continue;
+            }
+        }
+        if let Some(prov) = filter.provenance {
+            if cell.provenance() != prov {
+                continue;
+            }
+        }
+        if filter.stale_frontier {
+            if cell.provenance() != Provenance::Stale {
+                continue;
+            }
+            let has_stale_parent = cell
+                .depends_on()
+                .iter()
+                .any(|&dep| graph.get(dep).is_some_and(|c| c.provenance() == Provenance::Stale));
+            if has_stale_parent {
+                continue;
+            }
+        }
+        if let Some(ref prefix) = filter.key_prefix {
+            match cell.key() {
+                Some(k) if k.starts_with(prefix.as_str()) => {}
+                _ => continue,
+            }
+        }
+        if let Some(ref needle) = text_needle {
+            let key_matched = cell
+                .key()
+                .is_some_and(|k| k.to_ascii_lowercase().contains(needle.as_str()));
+            if !key_matched {
+                let payload = blobs.get(cell.payload_ref())?;
+                let payload_lower = String::from_utf8_lossy(&payload).to_ascii_lowercase();
+                if !payload_lower.contains(needle.as_str()) {
+                    continue;
+                }
+            }
+        }
+
+        results.push(cell.clone());
+    }
+
+    // BTreeMap iteration is already stably sorted by CellId.
+    Ok(results)
 }

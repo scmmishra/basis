@@ -12,6 +12,8 @@ mod blob;
 mod db;
 mod engine;
 mod error;
+mod graph;
+mod merge;
 mod query;
 
 pub use blob::BlobStore;
