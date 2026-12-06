@@ -1,0 +1,538 @@
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use basis_core::{CapabilityKind, CapabilitySet, CellId, Hash, Provenance};
+use basis_store::{BasisStore, QueryFilter};
+use basis_vm::{ActionHandler, ActionOutput, ActionRequest, VmError};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::config::{ApprovalPolicy, BasisConfig};
+use crate::overlay::OverlayManager;
+use crate::process::{run_command_bounded, substitute_argv_template, ShellSandboxMode};
+use crate::HostError;
+
+const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Record of a file mutation performed by `write_file` or `edit_file` inside an overlay,
+/// used to notify [`BasisStore::update_observed`] / staleness cascades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMutation {
+    pub timeline: String,
+    pub relative_path: String,
+    pub new_content: Vec<u8>,
+    pub blake3: Hash,
+}
+
+/// Built-in and config-scoped [`ActionHandler`] backed by [`OverlayManager`] and [`BasisConfig`].
+///
+/// Implements:
+/// - `read_file` (`path`, optional 1-indexed `offset`, optional `limit`)
+/// - `write_file` (`path`, `content` — atomic write inside active overlay)
+/// - `edit_file` (`path`, `old_str`, `new_str`, optional `replace_all`)
+/// - `shell` (`command`/`cmd`, optional `timeout_secs` — OS-sandboxed with hard timeout)
+/// - Custom scoped command actions declared under `[actions.*]` in `basis.toml`.
+pub struct HostActionDriver {
+    config: BasisConfig,
+    overlays: Arc<Mutex<OverlayManager>>,
+    active_timeline: Arc<Mutex<String>>,
+    sandbox_mode: ShellSandboxMode,
+    mutations: Vec<FileMutation>,
+    pre_approved_actions: BTreeSet<String>,
+}
+
+impl HostActionDriver {
+    /// Creates a new [`HostActionDriver`] sharing `overlays` and `active_timeline`.
+    #[must_use]
+    pub fn new(
+        config: BasisConfig,
+        overlays: Arc<Mutex<OverlayManager>>,
+        active_timeline: Arc<Mutex<String>>,
+        sandbox_mode: ShellSandboxMode,
+    ) -> Self {
+        Self {
+            config,
+            overlays,
+            active_timeline,
+            sandbox_mode,
+            mutations: Vec::new(),
+            pre_approved_actions: BTreeSet::new(),
+        }
+    }
+
+    /// Grants one-time human approval for the next execution of `action` (used when
+    /// resuming after [`HostError::ApprovalRequired`]).
+    pub fn approve_once(&mut self, action: impl Into<String>) {
+        self.pre_approved_actions.insert(action.into());
+    }
+
+    /// Updates the active timeline name targeted by subsequent file/shell actions.
+    pub fn set_active_timeline(&self, timeline: impl Into<String>) -> Result<(), HostError> {
+        let mut guard = self.active_timeline.lock().map_err(|_| {
+            HostError::InvalidArgument("active timeline mutex poisoned".to_owned())
+        })?;
+        *guard = timeline.into();
+        Ok(())
+    }
+
+    /// Drains all file mutations recorded since the last drain.
+    pub fn drain_mutations(&mut self) -> Vec<FileMutation> {
+        std::mem::take(&mut self.mutations)
+    }
+
+    /// Executes an action directly with typed [`HostError`] reporting.
+    pub fn execute_host(
+        &mut self,
+        request: &ActionRequest,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, HostError> {
+        // 1. Capability verb check.
+        if !capabilities.allows_act_verb(&request.action) {
+            return Err(HostError::CapabilityDenied {
+                kind: CapabilityKind::ActVerb,
+                target: request.action.clone(),
+            });
+        }
+
+        // 2. basis.toml approval policy gate.
+        match self.config.approval_for(&request.action) {
+            ApprovalPolicy::Auto => {}
+            ApprovalPolicy::Human => {
+                if !self.pre_approved_actions.remove(&request.action) {
+                    return Err(HostError::ApprovalRequired {
+                        action: request.action.clone(),
+                        args: request.args.clone(),
+                    });
+                }
+            }
+            ApprovalPolicy::Deny => {
+                return Err(HostError::ActionDenied {
+                    action: request.action.clone(),
+                });
+            }
+        }
+
+        // 3. Dispatch built-ins or configured scoped command actions.
+        match request.action.as_str() {
+            "read_file" => self.exec_read_file(&request.args, capabilities),
+            "write_file" => self.exec_write_file(&request.args, capabilities),
+            "edit_file" => self.exec_edit_file(&request.args, capabilities),
+            "shell" => self.exec_shell(&request.args),
+            other => self.exec_scoped_action(other, &request.args),
+        }
+    }
+
+    fn current_timeline(&self) -> Result<String, HostError> {
+        self.active_timeline
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| HostError::InvalidArgument("active timeline mutex poisoned".to_owned()))
+    }
+
+    fn exec_read_file(
+        &self,
+        args: &serde_json::Value,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, HostError> {
+        let rel_path = require_str_arg(args, "path")?;
+        let offset = opt_usize_arg(args, "offset")?;
+        let limit = opt_usize_arg(args, "limit")?;
+
+        if let Some(0) = offset {
+            return Err(HostError::InvalidArgument(
+                "read_file 'offset' is 1-indexed and must be >= 1".to_owned(),
+            ));
+        }
+
+        let timeline = self.current_timeline()?;
+        let resolved = {
+            let overlays = self.overlays.lock().map_err(|_| {
+                HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
+            })?;
+            overlays.resolve_path(&timeline, rel_path)?
+        };
+
+        if !capabilities.allows_path(&resolved.relative_posix) {
+            return Err(HostError::CapabilityDenied {
+                kind: CapabilityKind::FilesystemGlob,
+                target: resolved.relative_posix,
+            });
+        }
+
+        let raw_bytes = fs::read(&resolved.absolute)?;
+        let file_hash = Hash::of(&raw_bytes);
+        let full_text = String::from_utf8_lossy(&raw_bytes);
+        let lines: Vec<&str> = full_text.lines().collect();
+        let total_lines = lines.len();
+
+        let start_idx = offset.map(|o| o.saturating_sub(1)).unwrap_or(0);
+        let sliced = if start_idx >= total_lines {
+            String::new()
+        } else {
+            let end_idx = match limit {
+                Some(lim) => start_idx.saturating_add(lim).min(total_lines),
+                None => total_lines,
+            };
+            lines[start_idx..end_idx].join("\n")
+        };
+
+        let payload = serde_json::to_vec(&json!({
+            "path": resolved.relative_posix,
+            "content": sliced,
+            "blake3": file_hash.to_hex(),
+            "total_lines": total_lines,
+            "offset": offset.unwrap_or(1),
+            "limit": limit,
+        }))?;
+
+        Ok(ActionOutput {
+            key: Some(format!("file:{}", resolved.relative_posix)),
+            payload,
+        })
+    }
+
+    fn exec_write_file(
+        &mut self,
+        args: &serde_json::Value,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, HostError> {
+        let rel_path = require_str_arg(args, "path")?;
+        let content = require_str_arg(args, "content")?;
+
+        let timeline = self.current_timeline()?;
+        let resolved = {
+            let overlays = self.overlays.lock().map_err(|_| {
+                HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
+            })?;
+            overlays.resolve_path(&timeline, rel_path)?
+        };
+
+        if !capabilities.allows_path(&resolved.relative_posix) {
+            return Err(HostError::CapabilityDenied {
+                kind: CapabilityKind::FilesystemGlob,
+                target: resolved.relative_posix,
+            });
+        }
+
+        let bytes = content.as_bytes();
+        atomic_write_file(&resolved.absolute, bytes)?;
+        let file_hash = Hash::of(bytes);
+
+        self.mutations.push(FileMutation {
+            timeline,
+            relative_path: resolved.relative_posix.clone(),
+            new_content: bytes.to_vec(),
+            blake3: file_hash,
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "path": resolved.relative_posix,
+            "bytes_written": bytes.len(),
+            "blake3": file_hash.to_hex(),
+        }))?;
+
+        Ok(ActionOutput {
+            key: Some(format!("file:{}", resolved.relative_posix)),
+            payload,
+        })
+    }
+
+    fn exec_edit_file(
+        &mut self,
+        args: &serde_json::Value,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, HostError> {
+        let rel_path = require_str_arg(args, "path")?;
+        let old_str = require_str_arg(args, "old_str")?;
+        let new_str = require_str_arg(args, "new_str")?;
+        let replace_all = opt_bool_arg(args, "replace_all")?.unwrap_or(false);
+
+        if old_str.is_empty() {
+            return Err(HostError::EditError {
+                path: rel_path.to_owned(),
+                reason: "old_str must not be empty".to_owned(),
+            });
+        }
+
+        let timeline = self.current_timeline()?;
+        let resolved = {
+            let overlays = self.overlays.lock().map_err(|_| {
+                HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
+            })?;
+            overlays.resolve_path(&timeline, rel_path)?
+        };
+
+        if !capabilities.allows_path(&resolved.relative_posix) {
+            return Err(HostError::CapabilityDenied {
+                kind: CapabilityKind::FilesystemGlob,
+                target: resolved.relative_posix,
+            });
+        }
+
+        let existing = fs::read_to_string(&resolved.absolute)?;
+        let match_count = existing.matches(old_str).count();
+
+        if match_count == 0 {
+            return Err(HostError::EditError {
+                path: resolved.relative_posix,
+                reason: "old_str not found in file (0 exact matches)".to_owned(),
+            });
+        }
+        if match_count > 1 && !replace_all {
+            return Err(HostError::EditError {
+                path: resolved.relative_posix,
+                reason: format!(
+                    "old_str matched {match_count} times; provide more surrounding context or set replace_all = true"
+                ),
+            });
+        }
+
+        let updated = if replace_all {
+            existing.replace(old_str, new_str)
+        } else {
+            existing.replacen(old_str, new_str, 1)
+        };
+
+        let bytes = updated.as_bytes();
+        atomic_write_file(&resolved.absolute, bytes)?;
+        let file_hash = Hash::of(bytes);
+
+        self.mutations.push(FileMutation {
+            timeline,
+            relative_path: resolved.relative_posix.clone(),
+            new_content: bytes.to_vec(),
+            blake3: file_hash,
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "path": resolved.relative_posix,
+            "replacements": if replace_all { match_count } else { 1 },
+            "blake3": file_hash.to_hex(),
+        }))?;
+
+        Ok(ActionOutput {
+            key: Some(format!("file:{}", resolved.relative_posix)),
+            payload,
+        })
+    }
+
+    fn exec_shell(&self, args: &serde_json::Value) -> Result<ActionOutput, HostError> {
+        let command_str = match args.get("command").or_else(|| args.get("cmd")) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.as_str(),
+            _ => {
+                return Err(HostError::InvalidArgument(
+                    "shell requires non-empty string field 'command' (or 'cmd')".to_owned(),
+                ));
+            }
+        };
+
+        let timeout_secs = match args.get("timeout_secs") {
+            None | Some(serde_json::Value::Null) => self
+                .config
+                .actions
+                .get("shell")
+                .map(|c| c.effective_timeout_secs())
+                .unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS),
+            Some(v) => v
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    HostError::InvalidArgument("shell 'timeout_secs' must be a positive integer".to_owned())
+                })?,
+        };
+
+        let timeline = self.current_timeline()?;
+        let overlay_dir = {
+            let overlays = self.overlays.lock().map_err(|_| {
+                HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
+            })?;
+            overlays.overlay_dir(&timeline)?.to_path_buf()
+        };
+
+        let shell_args = vec!["-c".to_owned(), command_str.to_owned()];
+        let out = run_command_bounded(
+            "/bin/sh",
+            &shell_args,
+            &overlay_dir,
+            timeout_secs,
+            self.sandbox_mode,
+            true,
+        )?;
+
+        let payload = serde_json::to_vec(&json!({
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+            "exit_code": out.exit_code,
+        }))?;
+
+        Ok(ActionOutput {
+            key: Some("shell:output".to_owned()),
+            payload,
+        })
+    }
+
+    fn exec_scoped_action(
+        &self,
+        action_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<ActionOutput, HostError> {
+        let cfg = self
+            .config
+            .actions
+            .get(action_name)
+            .ok_or_else(|| HostError::ActionDenied {
+                action: action_name.to_owned(),
+            })?;
+        let template = cfg.command.as_ref().ok_or_else(|| {
+            HostError::ConfigInvalid(format!(
+                "action '{action_name}' has no command template configured"
+            ))
+        })?;
+        let rendered = substitute_argv_template(template, args)?;
+        let Some((program, rest)) = rendered.split_first() else {
+            return Err(HostError::ConfigInvalid(format!(
+                "action '{action_name}' rendered empty command"
+            )));
+        };
+
+        let timeline = self.current_timeline()?;
+        let overlay_dir = {
+            let overlays = self.overlays.lock().map_err(|_| {
+                HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
+            })?;
+            overlays.overlay_dir(&timeline)?.to_path_buf()
+        };
+
+        let out = run_command_bounded(
+            program,
+            rest,
+            &overlay_dir,
+            cfg.effective_timeout_secs(),
+            self.sandbox_mode,
+            true,
+        )?;
+
+        let payload = serde_json::to_vec(&json!({
+            "action": action_name,
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+            "exit_code": out.exit_code,
+        }))?;
+
+        Ok(ActionOutput {
+            key: Some(format!("action:{action_name}")),
+            payload,
+        })
+    }
+}
+
+impl ActionHandler for HostActionDriver {
+    fn execute(
+        &mut self,
+        request: &ActionRequest,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, VmError> {
+        self.execute_host(request, capabilities)
+            .map_err(|err| err.into_vm_error("act"))
+    }
+}
+
+/// Applies recorded [`FileMutation`]s to `store`, invoking [`BasisStore::update_observed`]
+/// (or [`BasisStore::invalidate`] if the cell was already promoted) on any matching
+/// `file:<path>` cells so downstream dependents cascade to `Stale`.
+pub fn apply_file_mutations(
+    store: &mut BasisStore,
+    mutations: &[FileMutation],
+) -> Result<Vec<CellId>, HostError> {
+    let mut invalidated = Vec::new();
+    for m in mutations {
+        let key = format!("file:{}", m.relative_path);
+        let matching = store.query(&QueryFilter::key_prefix(&key))?;
+        for cell in matching {
+            if cell.key() != Some(key.as_str()) {
+                continue;
+            }
+            match cell.provenance() {
+                Provenance::Observed => {
+                    let (_, stale_deps) = store.update_observed(cell.id(), &m.new_content)?;
+                    invalidated.extend(stale_deps);
+                }
+                Provenance::Verified | Provenance::Inferred => {
+                    let stale = store.invalidate(cell.id())?;
+                    invalidated.extend(stale);
+                }
+                Provenance::Asserted | Provenance::Stale => {}
+            }
+        }
+    }
+    Ok(invalidated)
+}
+
+fn require_str_arg<'a>(args: &'a serde_json::Value, field: &str) -> Result<&'a str, HostError> {
+    args.get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            HostError::InvalidArgument(format!("missing required string argument '{field}'"))
+        })
+}
+
+fn opt_usize_arg(args: &serde_json::Value, field: &str) -> Result<Option<usize>, HostError> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                HostError::InvalidArgument(format!("argument '{field}' must be a non-negative integer"))
+            }),
+    }
+}
+
+fn opt_bool_arg(args: &serde_json::Value, field: &str) -> Result<Option<bool>, HostError> {
+    match args.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| {
+            HostError::InvalidArgument(format!("argument '{field}' must be a boolean"))
+        }),
+    }
+}
+
+fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), HostError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("basis_file");
+    let tmp_path = dest.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let write_res = (|| -> Result<(), HostError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}

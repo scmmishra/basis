@@ -1,4 +1,4 @@
-use basis_core::{CapabilityKind, CoreError};
+use basis_core::{CapabilityKind, CoreError, Hash};
 use basis_store::StoreError;
 use thiserror::Error;
 
@@ -40,6 +40,19 @@ pub enum VmError {
 
     #[error("host callback error in '{syscall}': {detail}")]
     HostError { syscall: String, detail: String },
+
+    #[error("human approval required for action '{action}'")]
+    ApprovalRequired {
+        action: String,
+        args: serde_json::Value,
+    },
+
+    #[error("oracle '{oracle}' hash mismatch: expected {expected}, got {actual}")]
+    OracleTampered {
+        oracle: String,
+        expected: Hash,
+        actual: Hash,
+    },
 
     #[error("spawn is not supported by the configured host")]
     SpawnUnsupported,

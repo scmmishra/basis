@@ -161,6 +161,22 @@ impl CapabilitySet {
             .iter()
             .any(|allowed| scoped_name_covers(allowed, oracle))
     }
+
+    /// Returns `true` if concrete POSIX path `path` is permitted by `self.fs_globs`.
+    ///
+    /// Concrete path characters (`*`, `?`, `[`, `{`) are matched literally—never
+    /// interpreted as wildcards—and `..`, `\`, or NUL bytes are always rejected.
+    #[must_use]
+    pub fn allows_path(&self, path: &str) -> bool {
+        let Ok(concrete) = parse_concrete_path(path) else {
+            return false;
+        };
+        self.fs_globs.iter().any(|pattern| {
+            parse_glob(pattern)
+                .map(|glob| glob_matches_concrete_path(&glob, &concrete))
+                .unwrap_or(false)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +345,121 @@ fn segment_pattern_covers(parent: &str, child: &str) -> bool {
         }
     }
 
+    dp[0][0]
+}
+
+struct ConcretePath {
+    is_absolute: bool,
+    segments: Vec<String>,
+}
+
+fn parse_concrete_path(raw: &str) -> Result<ConcretePath, CoreError> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: format!("invalid concrete path '{raw}'"),
+        });
+    }
+    let is_absolute = raw.starts_with('/');
+    let trimmed = if is_absolute {
+        raw.strip_prefix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+    if is_absolute && trimmed.is_empty() {
+        return Ok(ConcretePath {
+            is_absolute: true,
+            segments: Vec::new(),
+        });
+    }
+    if trimmed.ends_with('/') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: format!("concrete path '{raw}' must not have trailing '/'"),
+        });
+    }
+
+    let mut segments = Vec::new();
+    let mut saw_dot = false;
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == ".." {
+            return Err(CoreError::InvalidCapabilityPattern {
+                kind: CapabilityKind::FilesystemGlob,
+                detail: format!("invalid segment in concrete path '{raw}'"),
+            });
+        }
+        if part == "." {
+            saw_dot = true;
+            continue;
+        }
+        segments.push(part.to_owned());
+    }
+    if segments.is_empty() && !is_absolute && saw_dot {
+        segments.push(".".to_owned());
+    }
+    Ok(ConcretePath {
+        is_absolute,
+        segments,
+    })
+}
+
+fn glob_matches_concrete_path(glob: &ParsedGlob, path: &ConcretePath) -> bool {
+    if glob.is_absolute != path.is_absolute {
+        return false;
+    }
+    let p = &glob.segments;
+    let c = &path.segments;
+    let m = p.len();
+    let n = c.len();
+
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..m).rev() {
+        if matches!(p[i], GlobSegment::GlobStar) {
+            dp[i][n] = dp[i + 1][n];
+        }
+    }
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = match &p[i] {
+                GlobSegment::GlobStar => dp[i + 1][j] || dp[i][j + 1],
+                GlobSegment::Pattern(pat) => {
+                    segment_matches_concrete(pat, &c[j]) && dp[i + 1][j + 1]
+                }
+            };
+        }
+    }
+    dp[0][0]
+}
+
+fn segment_matches_concrete(pattern: &str, segment: &str) -> bool {
+    if pattern == segment {
+        return true;
+    }
+    if contains_unsupported_glob_meta(pattern) {
+        return false;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = segment.chars().collect();
+    let m = p.len();
+    let n = s.len();
+
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..m).rev() {
+        if p[i] == '*' {
+            dp[i][n] = dp[i + 1][n];
+        }
+    }
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = match p[i] {
+                '*' => dp[i + 1][j] || dp[i][j + 1],
+                '?' => dp[i + 1][j + 1],
+                ch => s[j] == ch && dp[i + 1][j + 1],
+            };
+        }
+    }
     dp[0][0]
 }
 

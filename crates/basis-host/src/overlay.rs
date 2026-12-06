@@ -1,0 +1,393 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::HostError;
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
+}
+
+/// Strategy used to materialize a forked timeline's workspace overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneStrategy {
+    /// APFS `clonefile` on macOS.
+    ApfsClonefile,
+    /// `cp -a --reflink=auto` on Linux.
+    ReflinkCopy,
+    /// Recursive filesystem copy fallback.
+    RecursiveCopy,
+}
+
+/// Canonicalized path verified to stay strictly within an active timeline's overlay root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPath {
+    /// Canonical absolute path inside the overlay directory.
+    pub absolute: PathBuf,
+    /// Canonical POSIX relative path (e.g. `"src/lib.rs"`) used for `CapabilitySet::allows_path`.
+    pub relative_posix: String,
+}
+
+/// Manages per-timeline workspace overlay directories and CoW cloning on `fork()`.
+///
+/// Enforces strict path canonicalization so neither `..` traversal nor symlinks
+/// can escape the active timeline's overlay root.
+#[derive(Debug, Clone)]
+pub struct OverlayManager {
+    overlays_root: PathBuf,
+    timelines: BTreeMap<String, PathBuf>,
+}
+
+impl OverlayManager {
+    /// Initializes an [`OverlayManager`] with `overlays_root` (e.g. `.basis/overlays`)
+    /// and binds the `"main"` timeline to `main_workspace`.
+    pub fn new(
+        overlays_root: impl Into<PathBuf>,
+        main_workspace: impl Into<PathBuf>,
+    ) -> Result<Self, HostError> {
+        let overlays_root = overlays_root.into();
+        let main_workspace = main_workspace.into();
+        fs::create_dir_all(&overlays_root)?;
+        fs::create_dir_all(&main_workspace)?;
+
+        let canon_overlays = fs::canonicalize(&overlays_root)?;
+        let canon_main = fs::canonicalize(&main_workspace)?;
+
+        let mut timelines = BTreeMap::new();
+        timelines.insert("main".to_owned(), canon_main);
+
+        Ok(Self {
+            overlays_root: canon_overlays,
+            timelines,
+        })
+    }
+
+    /// Registers an existing directory as the overlay root for `timeline`.
+    pub fn register_timeline(
+        &mut self,
+        timeline: impl Into<String>,
+        workspace_dir: impl Into<PathBuf>,
+    ) -> Result<PathBuf, HostError> {
+        let timeline = timeline.into();
+        validate_timeline_segment(&timeline)?;
+        let dir = workspace_dir.into();
+        fs::create_dir_all(&dir)?;
+        let canon = fs::canonicalize(&dir)?;
+        self.timelines.insert(timeline, canon.clone());
+        Ok(canon)
+    }
+
+    /// Returns the canonical overlay directory for `timeline`.
+    pub fn overlay_dir(&self, timeline: &str) -> Result<&Path, HostError> {
+        self.timelines
+            .get(timeline)
+            .map(PathBuf::as_path)
+            .ok_or_else(|| HostError::OverlayNotFound(timeline.to_owned()))
+    }
+
+    /// Creates an isolated CoW workspace overlay for `child` cloned from `parent`.
+    ///
+    /// Uses `clonefile` on macOS (APFS) and `cp -a --reflink=auto` on Linux,
+    /// falling back to a safe recursive copy when CoW is unsupported or when
+    /// `overlays_root` resides inside `parent`.
+    pub fn fork_overlay(
+        &mut self,
+        parent: &str,
+        child: &str,
+    ) -> Result<(PathBuf, CloneStrategy), HostError> {
+        validate_timeline_segment(child)?;
+        if self.timelines.contains_key(child) {
+            return Err(HostError::OverlayAlreadyExists(child.to_owned()));
+        }
+
+        let parent_dir = self.overlay_dir(parent)?.to_path_buf();
+        let child_dir = self.overlays_root.join(child);
+        if child_dir.exists() {
+            return Err(HostError::OverlayAlreadyExists(child.to_owned()));
+        }
+
+        let dst_inside_src = child_dir.starts_with(&parent_dir);
+        let strategy = if !dst_inside_src {
+            clone_tree_cow(&parent_dir, &child_dir, &self.overlays_root)?
+        } else {
+            copy_dir_recursive(&parent_dir, &child_dir, Some(&self.overlays_root))?;
+            CloneStrategy::RecursiveCopy
+        };
+
+        let canon_child = fs::canonicalize(&child_dir)?;
+        self.timelines.insert(child.to_owned(), canon_child.clone());
+        Ok((canon_child, strategy))
+    }
+
+    /// Reclaims a non-main overlay directory when dropping an unmerged fork.
+    pub fn remove_overlay(&mut self, timeline: &str) -> Result<bool, HostError> {
+        if timeline == "main" {
+            return Err(HostError::InvalidTimelineName(
+                "cannot remove 'main' workspace overlay".to_owned(),
+            ));
+        }
+        let Some(dir) = self.timelines.remove(timeline) else {
+            return Ok(false);
+        };
+        if dir.starts_with(&self.overlays_root) && dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(true)
+    }
+
+    /// Strictly resolves and jails `rel_path` inside `timeline`'s overlay root.
+    ///
+    /// Rejects:
+    /// - empty paths, NUL bytes, backslashes, absolute paths, and `..` segments;
+    /// - any existing intermediate or target symlink whose canonical target escapes
+    ///   the overlay root (or is dangling).
+    ///
+    /// Returns both the canonical absolute path and the canonical POSIX relative path
+    /// (reflecting internal symlink targets so capability glob checks cannot be bypassed
+    /// via internal symlinks).
+    pub fn resolve_path(&self, timeline: &str, rel_path: &str) -> Result<ResolvedPath, HostError> {
+        let root = self.overlay_dir(timeline)?;
+        let canon_root = fs::canonicalize(root)?;
+
+        if rel_path.is_empty() || rel_path.trim().is_empty() {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "path must not be empty".to_owned(),
+            });
+        }
+        if rel_path.contains('\0') {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "path contains NUL byte".to_owned(),
+            });
+        }
+        if rel_path.contains('\\') {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "path must use POSIX '/' separators".to_owned(),
+            });
+        }
+        if rel_path.starts_with('/') {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "absolute paths are not permitted inside workspace overlay".to_owned(),
+            });
+        }
+
+        let mut normal_components = Vec::new();
+        for comp in Path::new(rel_path).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => normal_components.push(seg.to_os_string()),
+                Component::ParentDir => {
+                    return Err(HostError::PathEscape {
+                        path: rel_path.to_owned(),
+                        reason: "'..' path traversal is forbidden".to_owned(),
+                    });
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(HostError::PathEscape {
+                        path: rel_path.to_owned(),
+                        reason: "absolute or prefixed paths are forbidden".to_owned(),
+                    });
+                }
+            }
+        }
+
+        if normal_components.is_empty() {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "path must name a file or subdirectory inside the overlay".to_owned(),
+            });
+        }
+
+        // Walk component by component, validating every existing prefix (including symlinks).
+        let mut probe = canon_root.clone();
+        let mut canonical_prefix = canon_root.clone();
+        let mut existing_depth = 0usize;
+
+        for (idx, seg) in normal_components.iter().enumerate() {
+            probe.push(seg);
+            match fs::symlink_metadata(&probe) {
+                Ok(_) => {
+                    let canon = fs::canonicalize(&probe).map_err(|e| HostError::PathEscape {
+                        path: rel_path.to_owned(),
+                        reason: format!("symlink or path failed canonicalization: {e}"),
+                    })?;
+                    if !canon.starts_with(&canon_root) {
+                        return Err(HostError::PathEscape {
+                            path: rel_path.to_owned(),
+                            reason: "path resolves outside workspace overlay root".to_owned(),
+                        });
+                    }
+                    canonical_prefix = canon;
+                    existing_depth = idx + 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        let mut final_abs = canonical_prefix;
+        for seg in &normal_components[existing_depth..] {
+            final_abs.push(seg);
+        }
+
+        if !final_abs.starts_with(&canon_root) {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "resolved path escapes workspace overlay root".to_owned(),
+            });
+        }
+
+        let rel_after_root =
+            final_abs
+                .strip_prefix(&canon_root)
+                .map_err(|_| HostError::PathEscape {
+                    path: rel_path.to_owned(),
+                    reason: "failed to strip overlay root prefix".to_owned(),
+                })?;
+
+        let relative_posix = path_to_posix(rel_after_root)?;
+
+        Ok(ResolvedPath {
+            absolute: final_abs,
+            relative_posix,
+        })
+    }
+}
+
+fn validate_timeline_segment(name: &str) -> Result<(), HostError> {
+    if name.trim().is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(HostError::InvalidTimelineName(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn path_to_posix(rel: &Path) -> Result<String, HostError> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => {
+                let s = s.to_str().ok_or_else(|| HostError::PathEscape {
+                    path: rel.display().to_string(),
+                    reason: "non-UTF-8 path component".to_owned(),
+                })?;
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(HostError::PathEscape {
+                    path: rel.display().to_string(),
+                    reason: "unexpected non-normal component after canonicalization".to_owned(),
+                });
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(".".to_owned());
+    }
+    Ok(parts.join("/"))
+}
+
+fn clone_tree_cow(
+    src: &Path,
+    dst: &Path,
+    skip_root: &Path,
+) -> Result<CloneStrategy, HostError> {
+    #[cfg(target_os = "macos")]
+    {
+        if try_macos_clonefile(src, dst) {
+            return Ok(CloneStrategy::ApfsClonefile);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if try_linux_reflink_cp(src, dst) {
+            return Ok(CloneStrategy::ReflinkCopy);
+        }
+    }
+
+    copy_dir_recursive(src, dst, Some(skip_root))?;
+    Ok(CloneStrategy::RecursiveCopy)
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(src_c) = CString::new(src.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(dst_c) = CString::new(dst.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `src_c` and `dst_c` are valid NUL-terminated C strings passed to the
+    // macOS `clonefile(2)` syscall with flags = 0.
+    let rc = unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    rc == 0
+}
+
+#[cfg(target_os = "linux")]
+fn try_linux_reflink_cp(src: &Path, dst: &Path) -> bool {
+    use std::process::Command;
+
+    Command::new("cp")
+        .arg("-a")
+        .arg("--reflink=auto")
+        .arg(src)
+        .arg(dst)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    skip_dir: Option<&Path>,
+) -> Result<(), HostError> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        if let Some(skip) = skip_dir {
+            if src_path == skip {
+                continue;
+            }
+        }
+        // Skip `.basis` metadata directory if cloning from a repo root.
+        if entry.file_name() == ".basis" {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        } else if file_type.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path, skip_dir)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
