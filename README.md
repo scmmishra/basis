@@ -12,7 +12,7 @@ Most agent frameworks are built around the wrong metaphor: a conversation. They 
 
 Basis starts from a different premise, explored further in **[Augmentative Scaffolding](https://shivam.dev/blog/augmentative-scaffolding)**: scaffolding should not mimic human bottlenecks or micromanage reasoning—it should give intelligence a clean substrate to operate in the present, grounded in verifiable reality.
 
-- **Presence over history (No context rot).** An agent should not be shackled by the noise of its own past. Basis replaces chat logs with a fresh Viewport rendered each turn from explicit lenses, keeping the model anchored only to what is still true right now.
+- **Presence over history (No context rot).** An agent should not be shackled by the noise of its own past. Basis replaces chat logs with a fresh Viewport rendered each turn (A Read-Eval-Render loop) from explicit lenses, keeping the model anchored only to what is still true right now.
 - **Truth as a structural invariant.** As models grow more capable, they also grow more persuasive. Epistemic rigor cannot live in a system prompt; it belongs in the kernel, where `Observed`, `Inferred`, `Verified`, and `Stale` are enforced by code rather than honor.
 - **Scale *with* intelligence, not against it.** Rigid workflows become obsolete as models get smarter. Minimal Layer 0 primitives—forkable state, sandboxed execution, capability attenuation, and external oracles—become more powerful as the intelligence using them improves.
 - **Absolute separation of mind and bedrock.** The LLM owns disposable user-space; the kernel and human own everything durable. Intelligence is free to explore, branch, and discard without corrupting the ground beneath it.
