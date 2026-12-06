@@ -235,4 +235,61 @@ fn static_system_prompt_contains_concrete_query_filter_example() {
         STATIC_SYSTEM_PROMPT.contains(r#"query({ provenance = "Stale", key_prefix = "claim:" })"#),
         "static system prompt must include concrete query() filter example"
     );
+    assert!(
+        STATIC_SYSTEM_PROMPT.contains("Sandbox: mode=rw|readonly shell_net=on|off"),
+        "static system prompt must document Viewport sandbox header"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn query_pin_unpin_by_key_and_viewport_sandbox_header() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let turn1 = r#"```lua
+put("plan:build", "compile workspace")
+query({ pin = { "plan:build" } })
+reply("pinned by key")
+```"#;
+    let turn2 = r#"```lua
+query({ unpin = { "plan:build" } })
+done("unpinned by key")
+```"#;
+
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+    let llm = Arc::new(MockLlm::new(vec![(turn1, usage), (turn2, usage)]));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file", "shell"]),
+        llm,
+    )
+    .unwrap();
+
+    let vp0 = rt.render_current_viewport().unwrap();
+    assert!(
+        vp0.dynamic_state.contains("Sandbox: mode=rw shell_net=off"),
+        "expected offline sandbox header, got:\n{}",
+        vp0.dynamic_state
+    );
+
+    assert!(matches!(rt.step_turn().await.unwrap(), StepOutcome::Reply { .. }));
+    assert_eq!(rt.viewport_summary().unwrap().pins.len(), 1);
+    assert_eq!(rt.viewport_summary().unwrap().pins[0].key, "plan:build");
+
+    assert!(matches!(rt.step_turn().await.unwrap(), StepOutcome::Done { .. }));
+    assert!(rt.viewport_summary().unwrap().pins.is_empty());
 }

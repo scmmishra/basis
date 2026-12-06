@@ -559,12 +559,15 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
     /// Renders the current Viewport without invoking the LLM.
     pub fn render_current_viewport(&self) -> Result<RenderedViewport, RuntimeError> {
+        let shell_network_enabled = self.config.allows_network("shell")
+            && !self.store.active_timeline().capabilities().network_hosts.is_empty();
         let dynamic = DynamicTurnInput {
             turn_number: self.turn_number + 1,
             budget: &self.budget,
             recent_observed_or_stale: &self.recent_observed_or_stale,
             latest_asserted: &self.latest_asserted,
             last_turn_error: self.last_turn_error.as_deref(),
+            shell_network_enabled,
         };
         render_viewport_with_cell_threshold(
             &self.store,

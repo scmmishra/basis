@@ -423,32 +423,28 @@ fn syscall_query(
         return Ok(result);
     }
 
-    let has_unpin = !parsed.unpin_ids.is_empty();
-    for &id in &parsed.unpin_ids {
-        c.unpin_id(id);
+    let has_unpin = !parsed.unpin_refs.is_empty();
+    for raw_ref in &parsed.unpin_refs {
+        if let Some(cid) = resolve_unpin_cell_id(c.store, raw_ref) {
+            c.unpin_id(cid);
+        }
     }
 
     let ephemeral = parsed.ephemeral;
     let cells = match parsed.pin_mode {
-        PinMode::ExplicitIds(ids) if !parsed.has_filter_fields => {
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                let cell = c
-                    .store
-                    .peek(id)
-                    .cloned()
-                    .ok_or(StoreError::CellNotFound(id))?;
-                c.pin_id(id, ephemeral);
+        PinMode::ExplicitRefs(refs) if !parsed.has_filter_fields => {
+            let mut out = Vec::with_capacity(refs.len());
+            for raw_ref in refs {
+                let cell = resolve_cell_ref(c.store, &raw_ref)?;
+                c.pin_id(cell.id(), ephemeral);
                 out.push(cell);
             }
             out
         }
-        PinMode::ExplicitIds(ids) => {
-            for id in ids {
-                if c.store.peek(id).is_none() {
-                    return Err(VmError::Store(StoreError::CellNotFound(id)));
-                }
-                c.pin_id(id, ephemeral);
+        PinMode::ExplicitRefs(refs) => {
+            for raw_ref in refs {
+                let cell = resolve_cell_ref(c.store, &raw_ref)?;
+                c.pin_id(cell.id(), ephemeral);
             }
             c.store.query(&parsed.filter)?
         }
@@ -1044,13 +1040,13 @@ fn lua_value_to_bytes(lua: &Lua, val: Value) -> Result<Vec<u8>, VmError> {
 enum PinMode {
     None,
     PinMatched,
-    ExplicitIds(Vec<CellId>),
+    ExplicitRefs(Vec<String>),
 }
 
 struct ParsedQuery {
     filter: QueryFilter,
     pin_mode: PinMode,
-    unpin_ids: Vec<CellId>,
+    unpin_refs: Vec<String>,
     ephemeral: bool,
     capabilities: Option<String>,
     has_filter_fields: bool,
@@ -1109,7 +1105,7 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
         return Ok(ParsedQuery {
             filter: QueryFilter::all(),
             pin_mode: PinMode::None,
-            unpin_ids: Vec::new(),
+            unpin_refs: Vec::new(),
             ephemeral: false,
             capabilities: None,
             has_filter_fields: false,
@@ -1156,7 +1152,7 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
         Value::Nil | Value::Boolean(false) => PinMode::None,
         Value::Boolean(true) => PinMode::PinMatched,
         Value::Table(pin_tbl) => {
-            let mut ids = Vec::new();
+            let mut refs = Vec::new();
             for entry in pin_tbl.sequence_values::<Value>() {
                 let val = entry.map_err(map_lua_err)?;
                 let raw = match val {
@@ -1171,37 +1167,109 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
                         return Err(VmError::InvalidArgument {
                             syscall: "query".to_owned(),
                             detail: format!(
-                                "'pin' entries must be CellId strings, got {}",
+                                "'pin' entries must be key or CellId strings, got {}",
                                 other.type_name()
                             ),
                         });
                     }
                 };
-                ids.push(parse_cell_id("query", &raw)?);
+                refs.push(raw);
             }
-            PinMode::ExplicitIds(ids)
+            PinMode::ExplicitRefs(refs)
         }
         other => {
             return Err(VmError::InvalidArgument {
                 syscall: "query".to_owned(),
                 detail: format!(
-                    "'pin' must be a boolean or an array of CellId strings, got {}",
+                    "'pin' must be a boolean or an array of key/CellId strings, got {}",
                     other.type_name()
                 ),
             });
         }
     };
 
-    let unpin_ids = extract_optional_cell_id_list("query", Some(&tbl), "unpin")?.unwrap_or_default();
+    let unpin_refs = extract_optional_string_list("query", Some(&tbl), "unpin")?.unwrap_or_default();
 
     Ok(ParsedQuery {
         filter,
         pin_mode,
-        unpin_ids,
+        unpin_refs,
         ephemeral,
         capabilities,
         has_filter_fields,
     })
+}
+
+fn resolve_cell_ref(store: &BasisStore, raw: &str) -> Result<Cell, VmError> {
+    if let Ok(id) = CellId::from_str(raw) {
+        if let Some(cell) = store.peek(id) {
+            return Ok(cell.clone());
+        }
+        if let Some(cell) = store.peek_by_key(raw) {
+            return Ok(cell.clone());
+        }
+        return Err(VmError::Store(StoreError::CellNotFound(id)));
+    }
+    store
+        .peek_by_key(raw)
+        .cloned()
+        .ok_or_else(|| VmError::InvalidArgument {
+            syscall: "query".to_owned(),
+            detail: format!("no cell found for key or CellId '{raw}'"),
+        })
+}
+
+fn resolve_unpin_cell_id(store: &BasisStore, raw: &str) -> Option<CellId> {
+    if let Ok(id) = CellId::from_str(raw) {
+        return Some(id);
+    }
+    store.peek_by_key(raw).map(Cell::id)
+}
+
+fn extract_optional_string_list(
+    syscall: &str,
+    opts: Option<&Table>,
+    field: &str,
+) -> Result<Option<Vec<String>>, VmError> {
+    let Some(tbl) = opts else {
+        return Ok(None);
+    };
+    match tbl.get::<Value>(field).map_err(map_lua_err)? {
+        Value::Nil => Ok(None),
+        Value::Table(list) => {
+            let mut items = Vec::new();
+            for entry in list.sequence_values::<Value>() {
+                let val = entry.map_err(map_lua_err)?;
+                let raw = match val {
+                    Value::String(s) => s
+                        .to_str()
+                        .map(|st| st.to_owned())
+                        .map_err(|e| VmError::InvalidArgument {
+                            syscall: syscall.to_owned(),
+                            detail: format!("invalid UTF-8 in '{field}': {e}"),
+                        })?,
+                    other => {
+                        return Err(VmError::InvalidArgument {
+                            syscall: syscall.to_owned(),
+                            detail: format!(
+                                "'{field}' entries must be key or CellId strings, got {}",
+                                other.type_name()
+                            ),
+                        });
+                    }
+                };
+                items.push(raw);
+            }
+            Ok(Some(items))
+        }
+        other => Err(VmError::InvalidArgument {
+            syscall: syscall.to_owned(),
+            detail: format!(
+                "'{field}' must be an array of key or CellId strings, got {}",
+                other.type_name()
+            ),
+        }),
+    }
 }
 
 fn extract_optional_cell_id_list(
