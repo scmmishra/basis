@@ -1,0 +1,76 @@
+# Basis workspace tasks for mise (https://mise.jdx.dev)
+# Run `mise tasks` to list all tasks, or `mise run install-dev` to install `basis-dev` globally.
+
+[tasks.build]
+description = "Build the debug `basis` CLI binary"
+run = "cargo build --bin basis"
+
+[tasks.build-release]
+description = "Build the release workspace"
+run = "cargo build --release --workspace"
+
+[tasks.install-dev]
+description = "Build and install `basis-dev` globally into ~/.local/bin (fast debug build)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+BIN_DIR="${BASIS_BIN_DIR:-$HOME/.local/bin}"
+cargo build --bin basis
+mkdir -p "$BIN_DIR"
+rm -f "$BIN_DIR/basis-dev"
+install -m 755 target/debug/basis "$BIN_DIR/basis-dev"
+echo "Installed basis-dev -> $BIN_DIR/basis-dev"
+"""
+
+[tasks.install]
+description = "Build and install release `basis` globally into ~/.local/bin"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+BIN_DIR="${BASIS_BIN_DIR:-$HOME/.local/bin}"
+cargo build --release --bin basis
+mkdir -p "$BIN_DIR"
+rm -f "$BIN_DIR/basis"
+install -m 755 target/release/basis "$BIN_DIR/basis"
+echo "Installed basis -> $BIN_DIR/basis"
+"""
+
+[tasks.test]
+description = "Run the full workspace test suite (including deterministic simulation)"
+run = "cargo test --workspace"
+
+[tasks.test-fast]
+description = "Run workspace tests excluding long-running deterministic simulation tests"
+run = "cargo test --workspace -- --skip deterministic_simulation"
+
+[tasks.clippy]
+description = "Run clippy with warnings denied across all targets"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.fmt]
+description = "Format all Rust crates in the workspace"
+run = "cargo fmt --all"
+
+[tasks.fmt-check]
+description = "Check Rust formatting without modifying files"
+run = "cargo fmt --all -- --check"
+
+[tasks.check-panics]
+description = "Verify zero .unwrap(), .expect(), or panic!() calls in kernel/library src/"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+if grep -rnE '\\.(unwrap|expect)\\(|panic!\\(' crates/*/src/; then
+  echo "ERROR: found forbidden panic/unwrap/expect in crates/*/src/" >&2
+  exit 1
+fi
+echo "OK: zero panics/unwraps in crates/*/src/"
+"""
+
+[tasks.check]
+description = "Run full local CI check (clippy, panic audit, and tests)"
+depends = ["clippy", "check-panics", "test"]
+
+[tasks.clean]
+description = "Remove Cargo build artifacts"
+run = "cargo clean"

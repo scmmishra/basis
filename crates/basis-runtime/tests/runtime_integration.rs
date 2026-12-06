@@ -573,14 +573,32 @@ approval = "human"
     }
     assert!(!ws_dir.path().join("out.txt").exists());
 
-    // Human approves -> re-executes without burning another LLM call!
+    // Human approves -> re-executes without burning another LLM call or double-logging tokens!
     let resumed = runtime.approve_pending_action().unwrap();
-    assert!(matches!(resumed, StepOutcome::Done { .. }));
+    match &resumed {
+        StepOutcome::Done {
+            usage,
+            usd_cents,
+            audit_entry,
+            ..
+        } => {
+            assert_eq!(*usage, TokenUsage::default());
+            assert_eq!(*usd_cents, 0);
+            assert_eq!(audit_entry.usage, TokenUsage::default());
+            assert_eq!(audit_entry.usd_cents, 0);
+        }
+        other => panic!("expected Done after approval replay, got {other:?}"),
+    }
     assert_eq!(
         fs::read_to_string(ws_dir.path().join("out.txt")).unwrap(),
         "approved content"
     );
     assert_eq!(llm.seen_viewports().len(), 2); // no extra LLM call!
+
+    // Summing audit.jsonl token usage matches actual budget spend (zero double-counting).
+    let audit = runtime.audit_log().read_all().unwrap();
+    let audit_total_tokens: u64 = audit.iter().map(|e| e.usage.total_tokens()).sum();
+    assert_eq!(audit_total_tokens, runtime.budget().spent_tokens());
 }
 
 // ---------------------------------------------------------------------------

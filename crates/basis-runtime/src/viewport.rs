@@ -16,12 +16,13 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
 4. Emit EXACTLY ONE fenced ```lua ... ``` code block per turn. Do not emit prose outside the block; use `reply(text)` to talk to the user or `done(summary)` to finish.
 
 ## Guest Luau Syscall API
+- `Cell` fields: `{ id, key, provenance, value, depends_on, receipt }` (`provenance` is `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
 - `get(id) -> Cell`
 - `put(key, val) -> Cell`
-- `query(filter) -> Cell[]` (supports `ancestors_of`, `descendants_of`, `provenance`, `stale_frontier`, `key_prefix`, `text_contains`, `pin`)
+- `query(filter) -> Cell[]` — filter table fields: `ancestors_of = id`, `descendants_of = id`, `provenance = "Inferred"|"Observed"|"Asserted"|"Verified"|"Stale"`, `stale_frontier = true`, `key_prefix = "claim:"`, `text_contains = "..."`, `pin = { id1, ... }` (e.g. `query({ provenance = "Stale", key_prefix = "claim:" })`)
 - `fork(name)` / `checkout(name)` / `merge(branch [, { targets = { ... } }])`
 - `act(action, args) -> Cell` (`read_file`, `write_file`, `edit_file`, `shell`, or configured actions)
-- `verify(oracle, opts) -> { passed, summary, promoted_cell }` (pass `{ promotes = cell.id }` to promote)
+- `verify(oracle, opts) -> { passed, summary, promoted_cell }` (pass `{ target = cell.id }` or `{ promotes = cell.id }` to promote)
 - `spawn(opts) -> Handle` / `await_all(h1, ...) -> Cell...`
 - `reply(text)` (streams prose to the human user and pauses for input)
 - `done(summary)` (terminates the current timeline loop with final result cell)"#;

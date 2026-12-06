@@ -62,8 +62,6 @@ struct PendingApproval {
     action: String,
     script: String,
     viewport_hash: Hash,
-    usage: TokenUsage,
-    usd_cents: u64,
 }
 
 /// Configuration bundle for constructing a [`BasisRuntime`].
@@ -114,7 +112,12 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         }
         let budget = *store.active_timeline().budget();
         let audit_log = AuditLog::new(runtime_cfg.store_root.join("audit.jsonl"));
-        let existing_turns = audit_log.read_all()?.len() as u64;
+        let existing_turns = audit_log
+            .read_all()?
+            .iter()
+            .map(|e| e.turn)
+            .max()
+            .unwrap_or(0);
 
         Ok(Self {
             llm,
@@ -302,8 +305,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         self.execute_script_turn(
             pending.script,
             pending.viewport_hash,
-            pending.usage,
-            pending.usd_cents,
+            TokenUsage::default(),
+            0,
             Some(pending.action),
         )
     }
@@ -421,8 +424,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     action: action.clone(),
                     script: script.clone(),
                     viewport_hash,
-                    usage,
-                    usd_cents,
                 });
                 let audit_entry = self.record_audit(
                     viewport_hash,
