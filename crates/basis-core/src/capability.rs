@@ -1,0 +1,461 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{CapabilityKind, CoreError};
+
+/// Capability boundary attached to every [`crate::Timeline`].
+///
+/// Child timelines must attenuate capabilities via [`CapabilitySet::attenuate`],
+/// which strictly enforces subsetting across every dimension so a child can
+/// never escalate privileges beyond its parent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySet {
+    /// Allowed filesystem path globs (POSIX `/` separators; `..` forbidden).
+    pub fs_globs: BTreeSet<String>,
+    /// Permitted `act` verbs and namespaced drivers (e.g. `"read_file"`, `"github.*"`).
+    pub act_verbs: BTreeSet<String>,
+    /// Allowed oracle names (e.g. `"cargo_test"`, `"github_ci"`).
+    pub oracles: BTreeSet<String>,
+    /// Allowed network hosts (e.g. `"api.github.com"`, `"*.example.com"`, `"localhost:3000"`).
+    pub network_hosts: BTreeSet<String>,
+    /// Maximum allowed fork/spawn nesting depth.
+    pub max_fork_depth: u32,
+}
+
+impl CapabilitySet {
+    /// Creates an empty capability set with zero permissions and zero fork depth.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Validates all patterns in this capability set.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for glob in &self.fs_globs {
+            parse_glob(glob)?;
+        }
+        for verb in &self.act_verbs {
+            validate_scoped_name(verb, CapabilityKind::ActVerb)?;
+        }
+        for oracle in &self.oracles {
+            validate_scoped_name(oracle, CapabilityKind::Oracle)?;
+        }
+        for host in &self.network_hosts {
+            parse_host_pattern(host)?;
+        }
+        Ok(())
+    }
+
+    /// Computes an attenuated [`CapabilitySet`] for a child timeline.
+    ///
+    /// Strictly rejects any attempt by `requested` to:
+    /// - widen or add filesystem globs beyond `self.fs_globs`,
+    /// - add or widen `act` verbs beyond `self.act_verbs`,
+    /// - add or widen oracle names beyond `self.oracles`,
+    /// - add or widen network hosts beyond `self.network_hosts`,
+    /// - increase `max_fork_depth` above `self.max_fork_depth`.
+    pub fn attenuate(&self, requested: &CapabilitySet) -> Result<CapabilitySet, CoreError> {
+        self.validate()?;
+        requested.validate()?;
+
+        if requested.max_fork_depth > self.max_fork_depth {
+            return Err(CoreError::CapabilityEscalation {
+                kind: CapabilityKind::MaxForkDepth,
+                detail: format!(
+                    "requested max_fork_depth {} exceeds parent limit {}",
+                    requested.max_fork_depth, self.max_fork_depth
+                ),
+            });
+        }
+
+        let parent_globs: Vec<ParsedGlob> = self
+            .fs_globs
+            .iter()
+            .map(|g| parse_glob(g))
+            .collect::<Result<_, _>>()?;
+
+        for req_glob_str in &requested.fs_globs {
+            let req_glob = parse_glob(req_glob_str)?;
+            let covered = parent_globs.iter().any(|pg| glob_covers(pg, &req_glob));
+            if !covered {
+                return Err(CoreError::CapabilityEscalation {
+                    kind: CapabilityKind::FilesystemGlob,
+                    detail: format!(
+                        "requested filesystem glob '{req_glob_str}' is not covered by parent globs"
+                    ),
+                });
+            }
+        }
+
+        for req_verb in &requested.act_verbs {
+            let covered = self
+                .act_verbs
+                .iter()
+                .any(|pv| scoped_name_covers(pv, req_verb));
+            if !covered {
+                return Err(CoreError::CapabilityEscalation {
+                    kind: CapabilityKind::ActVerb,
+                    detail: format!(
+                        "requested act verb '{req_verb}' is not permitted by parent capabilities"
+                    ),
+                });
+            }
+        }
+
+        for req_oracle in &requested.oracles {
+            let covered = self
+                .oracles
+                .iter()
+                .any(|po| scoped_name_covers(po, req_oracle));
+            if !covered {
+                return Err(CoreError::CapabilityEscalation {
+                    kind: CapabilityKind::Oracle,
+                    detail: format!(
+                        "requested oracle '{req_oracle}' is not permitted by parent capabilities"
+                    ),
+                });
+            }
+        }
+
+        let parent_hosts: Vec<ParsedHost> = self
+            .network_hosts
+            .iter()
+            .map(|h| parse_host_pattern(h))
+            .collect::<Result<_, _>>()?;
+
+        for req_host_str in &requested.network_hosts {
+            let req_host = parse_host_pattern(req_host_str)?;
+            let covered = parent_hosts.iter().any(|ph| host_covers(ph, &req_host));
+            if !covered {
+                return Err(CoreError::CapabilityEscalation {
+                    kind: CapabilityKind::NetworkHost,
+                    detail: format!(
+                        "requested network host '{req_host_str}' is not permitted by parent capabilities"
+                    ),
+                });
+            }
+        }
+
+        Ok(requested.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobSegment {
+    GlobStar,
+    Pattern(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedGlob {
+    is_absolute: bool,
+    segments: Vec<GlobSegment>,
+}
+
+fn parse_glob(raw: &str) -> Result<ParsedGlob, CoreError> {
+    if raw.is_empty() || raw.trim().is_empty() {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: "glob must not be empty".to_owned(),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: format!("glob '{raw}' contains NUL byte"),
+        });
+    }
+    if raw.contains('\\') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: format!("glob '{raw}' must use POSIX '/' separators"),
+        });
+    }
+
+    let is_absolute = raw.starts_with('/');
+    let trimmed = if is_absolute {
+        raw.strip_prefix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
+
+    if is_absolute && trimmed.is_empty() {
+        return Ok(ParsedGlob {
+            is_absolute: true,
+            segments: Vec::new(),
+        });
+    }
+
+    if trimmed.ends_with('/') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            detail: format!("glob '{raw}' must not have a trailing '/'"),
+        });
+    }
+
+    let mut segments = Vec::new();
+    let mut saw_dot = false;
+    for part in trimmed.split('/') {
+        if part.is_empty() {
+            return Err(CoreError::InvalidCapabilityPattern {
+                kind: CapabilityKind::FilesystemGlob,
+                detail: format!("glob '{raw}' contains an empty path segment"),
+            });
+        }
+        if part == ".." {
+            return Err(CoreError::InvalidCapabilityPattern {
+                kind: CapabilityKind::FilesystemGlob,
+                detail: format!("glob '{raw}' must not contain '..' path traversal"),
+            });
+        }
+        if part == "." {
+            saw_dot = true;
+            continue;
+        }
+        if part == "**" {
+            segments.push(GlobSegment::GlobStar);
+        } else {
+            segments.push(GlobSegment::Pattern(part.to_owned()));
+        }
+    }
+
+    if segments.is_empty() && !is_absolute && saw_dot {
+        segments.push(GlobSegment::Pattern(".".to_owned()));
+    }
+
+    Ok(ParsedGlob {
+        is_absolute,
+        segments,
+    })
+}
+
+fn contains_unsupported_glob_meta(segment: &str) -> bool {
+    segment.contains('[') || segment.contains(']') || segment.contains('{') || segment.contains('}')
+}
+
+/// Sound language-inclusion check: returns `true` only when every path matched
+/// by `child` is guaranteed to be matched by `parent`.
+fn glob_covers(parent: &ParsedGlob, child: &ParsedGlob) -> bool {
+    if parent.is_absolute != child.is_absolute {
+        return false;
+    }
+    if parent.segments == child.segments {
+        return true;
+    }
+
+    let p = &parent.segments;
+    let c = &child.segments;
+    let m = p.len();
+    let n = c.len();
+
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+
+    for i in (0..m).rev() {
+        if matches!(p[i], GlobSegment::GlobStar) {
+            dp[i][n] = dp[i + 1][n];
+        }
+    }
+
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = match &p[i] {
+                GlobSegment::GlobStar => dp[i + 1][j] || dp[i][j + 1],
+                GlobSegment::Pattern(p_pat) => match &c[j] {
+                    GlobSegment::GlobStar => false,
+                    GlobSegment::Pattern(c_pat) => {
+                        segment_pattern_covers(p_pat, c_pat) && dp[i + 1][j + 1]
+                    }
+                },
+            };
+        }
+    }
+
+    dp[0][0]
+}
+
+fn segment_pattern_covers(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return true;
+    }
+    if contains_unsupported_glob_meta(parent) || contains_unsupported_glob_meta(child) {
+        return false;
+    }
+
+    let p: Vec<char> = parent.chars().collect();
+    let c: Vec<char> = child.chars().collect();
+    let m = p.len();
+    let n = c.len();
+
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+
+    for i in (0..m).rev() {
+        if p[i] == '*' {
+            dp[i][n] = dp[i + 1][n];
+        }
+    }
+
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i][j] = match p[i] {
+                '*' => dp[i + 1][j] || dp[i][j + 1],
+                '?' => c[j] != '*' && dp[i + 1][j + 1],
+                ch => c[j] == ch && dp[i + 1][j + 1],
+            };
+        }
+    }
+
+    dp[0][0]
+}
+
+fn validate_scoped_name(name: &str, kind: CapabilityKind) -> Result<(), CoreError> {
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind,
+            detail: format!("pattern '{name}' must be non-empty without whitespace"),
+        });
+    }
+    if name == "*" {
+        return Ok(());
+    }
+    if let Some(prefix) = name.strip_suffix(".*") {
+        if prefix.is_empty()
+            || prefix.contains('*')
+            || prefix.starts_with('.')
+            || prefix.ends_with('.')
+            || prefix.contains("..")
+        {
+            return Err(CoreError::InvalidCapabilityPattern {
+                kind,
+                detail: format!("invalid namespace wildcard '{name}'"),
+            });
+        }
+        return Ok(());
+    }
+    if name.contains('*') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind,
+            detail: format!(
+                "pattern '{name}' may only use '*' as a standalone wildcard or trailing '.*' namespace suffix"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn scoped_name_covers(parent: &str, child: &str) -> bool {
+    if parent == child || parent == "*" {
+        return true;
+    }
+    if let Some(prefix_without_star) = parent.strip_suffix('*')
+        && prefix_without_star.ends_with('.')
+    {
+        return child.starts_with(prefix_without_star) && child.len() > prefix_without_star.len();
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+fn parse_host_pattern(raw: &str) -> Result<ParsedHost, CoreError> {
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("host pattern '{raw}' must be non-empty without whitespace"),
+        });
+    }
+    if raw.contains('/') || raw.contains('@') || raw.contains("://") {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("host pattern '{raw}' must not include scheme, path, or credentials"),
+        });
+    }
+
+    let (host_part, port) = if let Some((h, p)) = raw.rsplit_once(':') {
+        if h.contains(':') {
+            // Multiple colons (e.g., raw IPv6 without port splitting); treat whole string as host.
+            (raw, None)
+        } else {
+            let parsed_port = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| CoreError::InvalidCapabilityPattern {
+                    kind: CapabilityKind::NetworkHost,
+                    detail: format!("host pattern '{raw}' has invalid port '{p}'"),
+                })?;
+            (h, Some(parsed_port))
+        }
+    } else {
+        (raw, None)
+    };
+
+    let normalized = host_part.to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("host pattern '{raw}' has empty host"),
+        });
+    }
+
+    if normalized != "*" {
+        if let Some(rest) = normalized.strip_prefix("*.") {
+            if rest.is_empty()
+                || rest.contains('*')
+                || rest.starts_with('.')
+                || rest.ends_with('.')
+                || rest.contains("..")
+            {
+                return Err(CoreError::InvalidCapabilityPattern {
+                    kind: CapabilityKind::NetworkHost,
+                    detail: format!("invalid wildcard host pattern '{raw}'"),
+                });
+            }
+        } else if normalized.contains('*')
+            || normalized.starts_with('.')
+            || normalized.ends_with('.')
+            || normalized.contains("..")
+        {
+            return Err(CoreError::InvalidCapabilityPattern {
+                kind: CapabilityKind::NetworkHost,
+                detail: format!("invalid host pattern '{raw}'"),
+            });
+        }
+    }
+
+    Ok(ParsedHost {
+        host: normalized,
+        port,
+    })
+}
+
+fn host_covers(parent: &ParsedHost, child: &ParsedHost) -> bool {
+    if let Some(parent_port) = parent.port
+        && child.port != Some(parent_port)
+    {
+        return false;
+    }
+
+    if parent.host == "*" {
+        return true;
+    }
+
+    if let Some(parent_suffix) = parent.host.strip_prefix('*') {
+        // parent_suffix starts with '.' (e.g. ".github.com")
+        if child.host == parent.host {
+            return true;
+        }
+        if child.host.starts_with("*.") {
+            return child.host.ends_with(parent_suffix) && child.host.len() > parent.host.len();
+        }
+        return child.host.ends_with(parent_suffix) && child.host.len() > parent_suffix.len();
+    }
+
+    child.host == parent.host
+}
