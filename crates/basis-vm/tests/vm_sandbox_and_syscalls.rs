@@ -531,3 +531,228 @@ fn capability_gates_block_unauthorized_actions_oracles_and_spawn_escalation() {
         assert_eq!(spawner.requests[0].capabilities.max_fork_depth, 3);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 5. Regression tests for review fixes (#1, #3, #5, #9, #10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn attenuated_child_cannot_escape_via_checkout_to_parent_or_sibling() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file", "shell"], &["cargo_test"]);
+    let vm = BasisVm::default();
+
+    let restricted_caps = CapabilitySet {
+        fs_globs: set(&["src/**"]),
+        act_verbs: set(&["read_file"]),
+        oracles: set(&["cargo_test"]),
+        network_hosts: set(&[]),
+        max_fork_depth: 2,
+    };
+    let child_budget = store.active_timeline().budget().remaining();
+    store
+        .fork_attenuated("worker-1", &restricted_caps, child_budget)
+        .unwrap();
+    store
+        .fork_attenuated("worker-2", &restricted_caps, child_budget)
+        .unwrap();
+    store.checkout("worker-1").unwrap();
+
+    let mut actions = MockActionHandler::new();
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = UnsupportedSpawnHandler;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    // Attempting to check out parent "main" to gain `shell` must be denied.
+    let err = vm
+        .eval_turn(r#"checkout("main")"#, &mut store, &mut host)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VmError::TimelineAccessDenied {
+            ref turn_root,
+            ref target
+        } if turn_root == "worker-1" && target == "main"
+    ));
+
+    // Attempting to check out sibling "worker-2" must also be denied.
+    let err = vm
+        .eval_turn(r#"checkout("worker-2")"#, &mut store, &mut host)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VmError::TimelineAccessDenied {
+            ref turn_root,
+            ref target
+        } if turn_root == "worker-1" && target == "worker-2"
+    ));
+
+    // Navigating within descendants forked by this child turn is still allowed.
+    vm.eval_turn(
+        r#"
+        fork("worker-1-sub")
+        checkout("worker-1-sub")
+        checkout("worker-1")
+        "#,
+        &mut store,
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(store.active_timeline().name(), "worker-1");
+}
+
+#[test]
+fn mistyped_or_misspelled_option_fields_fail_with_invalid_argument() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file"], &["cargo_test"]);
+    let vm = BasisVm::default();
+
+    let mut actions = MockActionHandler::new();
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = UnsupportedSpawnHandler;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    let bad_scripts = [
+        // Passing the cell table instead of cell.id to verify.promotes
+        r#"local c = put("k", "v"); verify("cargo_test", { promotes = c })"#,
+        // Misspelled filter key in query
+        r#"query({ provenence = "Verified", pin = true })"#,
+        // Wrong type for key_prefix
+        r#"query({ key_prefix = 123 })"#,
+        // Wrong type for stale_frontier
+        r#"query({ stale_frontier = "yes" })"#,
+        // Wrong type for merge targets
+        r#"fork("b"); merge("b", { targets = "not-a-list" })"#,
+    ];
+
+    for script in bad_scripts {
+        let err = vm.eval_turn(script, &mut store, &mut host).unwrap_err();
+        assert!(
+            matches!(err, VmError::InvalidArgument { .. }),
+            "expected InvalidArgument for `{script}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn pcall_swallowed_syscall_error_does_not_leak_into_later_runtime_error() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file"], &[]);
+    let vm = BasisVm::default();
+
+    let mut actions = MockActionHandler::new();
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = UnsupportedSpawnHandler;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    let script = r#"
+        local ok, _ = pcall(act, "shell", {})
+        assert(ok == false)
+        local x = nil
+        return x.boom
+    "#;
+
+    let err = vm.eval_turn(script, &mut store, &mut host).unwrap_err();
+    assert!(
+        matches!(err, VmError::RuntimeError(_)),
+        "expected RuntimeError (not stale CapabilityDenied), got {err:?}"
+    );
+}
+
+#[test]
+fn binary_payloads_round_trip_losslessly_and_await_all_propagates_missing_blob() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["binary_read"], &[]);
+    let vm = BasisVm::default();
+
+    let raw_bytes: Vec<u8> = vec![0x00, 0xFF, 0xFE, 0x80, 0x01, 0x7F];
+
+    struct BinaryAction(Vec<u8>);
+    impl ActionHandler for BinaryAction {
+        fn execute(
+            &mut self,
+            _request: &ActionRequest,
+            _capabilities: &CapabilitySet,
+        ) -> Result<ActionOutput, VmError> {
+            Ok(ActionOutput {
+                key: Some("bin:in".to_owned()),
+                payload: self.0.clone(),
+            })
+        }
+    }
+
+    struct MissingBlobSpawner;
+    impl SpawnHandler for MissingBlobSpawner {
+        fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnHandle, VmError> {
+            Ok(SpawnHandle {
+                id: "h-missing".to_owned(),
+                timeline: request.name.clone(),
+            })
+        }
+
+        fn await_all(&mut self, _handles: &[SpawnHandle]) -> Result<Vec<Cell>, VmError> {
+            let missing_blob = basis_core::BlobHash::of_bytes(b"never-written-to-store");
+            let cell = Cell::new(
+                Some("ghost".to_owned()),
+                missing_blob,
+                Provenance::Inferred,
+                vec![],
+            )?;
+            Ok(vec![cell])
+        }
+    }
+
+    let mut actions = BinaryAction(raw_bytes.clone());
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = MissingBlobSpawner;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    // Binary payload round-trips without U+FFFD corruption.
+    vm.eval_turn(
+        r#"
+        local obs = act("binary_read", {})
+        local loaded = get(obs.id)
+        local copied = put("bin:out", loaded.value)
+        assert(copied.payload_ref == obs.payload_ref)
+        "#,
+        &mut store,
+        &mut host,
+    )
+    .unwrap();
+
+    let out = store.query(&QueryFilter::key_prefix("bin:out")).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(store.read_blob(out[0].payload_ref()).unwrap(), raw_bytes);
+
+    // await_all must propagate StoreError::BlobNotFound instead of returning empty bytes.
+    let err = vm
+        .eval_turn(
+            r#"
+            local h = spawn({ name = "ghost-child" })
+            local _ = await_all(h)
+            "#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Store(StoreError::BlobNotFound(_))),
+        "expected BlobNotFound from await_all, got {err:?}"
+    );
+}

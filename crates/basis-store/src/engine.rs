@@ -163,6 +163,33 @@ impl BasisStore {
         Ok(names)
     }
 
+    /// Returns `true` if `candidate` equals `ancestor` or descends from `ancestor`
+    /// along persisted timeline parent links.
+    pub fn is_timeline_descendant_or_eq(
+        &self,
+        ancestor: &str,
+        candidate: &str,
+    ) -> Result<bool, StoreError> {
+        if candidate == ancestor {
+            return Ok(self.db.get_timeline(candidate)?.is_some());
+        }
+
+        let mut visited = BTreeSet::new();
+        let mut current = candidate.to_owned();
+        while visited.insert(current.clone()) {
+            let record = self
+                .db
+                .get_timeline(&current)?
+                .ok_or_else(|| StoreError::TimelineNotFound(current.clone()))?;
+            match record.timeline.parent() {
+                Some(parent) if parent == ancestor => return Ok(true),
+                Some(parent) => current = parent.to_owned(),
+                None => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     // -----------------------------------------------------------------------
     // Truth Engine: turn-scoped read-set tracking & cell reads/writes
     // -----------------------------------------------------------------------

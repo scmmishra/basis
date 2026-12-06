@@ -20,6 +20,9 @@ pub enum VmError {
         target: String,
     },
 
+    #[error("timeline access denied: turn rooted at '{turn_root}' cannot checkout '{target}'")]
+    TimelineAccessDenied { turn_root: String, target: String },
+
     #[error("instruction limit exceeded (max {limit} interrupt ticks)")]
     InstructionLimitExceeded { limit: u64 },
 

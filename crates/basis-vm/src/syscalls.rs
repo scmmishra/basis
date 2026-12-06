@@ -1,41 +1,110 @@
 use std::cell::RefCell;
+use std::fmt;
 use std::str::FromStr;
+use std::sync::Mutex;
 
 use basis_core::{BudgetLimits, CapabilityKind, CapabilitySet, Cell, CellId, Provenance, Receipt};
 use basis_store::{BasisStore, QueryFilter, StoreError};
 use mlua::{Lua, LuaSerdeExt, MultiValue, Scope, Table, Value};
 
-use crate::host::{
-    ActionRequest, HostCallbacks, OracleRequest, SpawnHandle, SpawnRequest,
-};
+use crate::host::{ActionRequest, HostCallbacks, OracleRequest, SpawnHandle, SpawnRequest};
 use crate::vm::{SyscallRecord, TurnOutcome};
 use crate::VmError;
 
-const DONE_SENTINEL: &str = "__basis_done_signal__";
+/// Internal error wrapper carrying an owned [`VmError`] directly through `mlua`'s
+/// `ExternalError` channel so errors cannot leak across `pcall` boundaries.
+#[derive(Debug)]
+pub(crate) struct ExternalVmError {
+    message: String,
+    inner: Mutex<Option<VmError>>,
+}
+
+impl ExternalVmError {
+    fn new(err: VmError) -> Self {
+        let message = err.to_string();
+        Self {
+            message,
+            inner: Mutex::new(Some(err)),
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<VmError> {
+        self.inner.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+impl fmt::Display for ExternalVmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExternalVmError {}
+
+/// Internal marker error raised by `done()` to halt script execution immediately.
+#[derive(Debug)]
+pub(crate) struct DoneSignal;
+
+impl fmt::Display for DoneSignal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("turn terminated via done()")
+    }
+}
+
+impl std::error::Error for DoneSignal {}
+
+/// Extracts a typed [`VmError`] attached to `err` (walking any `CallbackError` wrappers).
+pub(crate) fn extract_vm_error(err: &mlua::Error) -> Option<VmError> {
+    match err {
+        mlua::Error::ExternalError(arc) => arc
+            .downcast_ref::<ExternalVmError>()
+            .and_then(ExternalVmError::take),
+        mlua::Error::CallbackError { cause, .. } => extract_vm_error(cause),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `err` (or a wrapped cause) is the internal [`DoneSignal`].
+pub(crate) fn is_done_signal(err: &mlua::Error) -> bool {
+    match err {
+        mlua::Error::ExternalError(arc) => arc.downcast_ref::<DoneSignal>().is_some(),
+        mlua::Error::CallbackError { cause, .. } => is_done_signal(cause),
+        _ => false,
+    }
+}
+
+fn to_lua_err(err: VmError) -> mlua::Error {
+    mlua::Error::external(ExternalVmError::new(err))
+}
 
 /// Mutable per-turn state shared across scoped syscall closures.
+///
+/// Captures the fixed turn principal (`turn_root_timeline` and `turn_capabilities`)
+/// at turn start so attenuated child timelines can never escalate privileges via `checkout`.
 pub(crate) struct TurnContext<'a, 'h> {
     pub(crate) store: &'a mut BasisStore,
     pub(crate) host: &'a mut HostCallbacks<'h>,
+    pub(crate) turn_root_timeline: String,
+    pub(crate) turn_capabilities: CapabilitySet,
     pub(crate) syscalls: Vec<SyscallRecord>,
     pub(crate) pinned_lenses: Vec<CellId>,
     pub(crate) replies: Vec<String>,
     pub(crate) done_cell: Option<Cell>,
-    pub(crate) done_signaled: bool,
-    pub(crate) last_error: Option<VmError>,
 }
 
 impl<'a, 'h> TurnContext<'a, 'h> {
     pub(crate) fn new(store: &'a mut BasisStore, host: &'a mut HostCallbacks<'h>) -> Self {
+        let turn_root_timeline = store.active_timeline().name().to_owned();
+        let turn_capabilities = store.active_timeline().capabilities().clone();
         Self {
             store,
             host,
+            turn_root_timeline,
+            turn_capabilities,
             syscalls: Vec::new(),
             pinned_lenses: Vec::new(),
             replies: Vec::new(),
             done_cell: None,
-            done_signaled: false,
-            last_error: None,
         }
     }
 
@@ -60,12 +129,6 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             self.pinned_lenses.push(id);
         }
     }
-
-    fn stash_error(&mut self, err: VmError) -> mlua::Error {
-        let msg = err.to_string();
-        self.last_error = Some(err);
-        mlua::Error::RuntimeError(msg)
-    }
 }
 
 /// Binds all Basis kernel syscalls into `lua.globals()` for the duration of `scope`.
@@ -79,21 +142,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // get(id) -> Cell
     let get_fn = scope
         .create_function(move |lua, id_str: String| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("get", &id_str);
-            let id = match parse_cell_id("get", &id_str) {
-                Ok(id) => id,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-            let cell = match c.store.get(id) {
-                Ok(cell) => cell,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            let payload = match c.store.read_blob(cell.payload_ref()) {
-                Ok(bytes) => bytes,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            cell_to_lua(lua, &cell, &payload)
+            let mut c = enter_syscall(ctx)?;
+            syscall_get(lua, &mut c, id_str).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("get", get_fn).map_err(map_setup_err)?;
@@ -101,17 +151,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // put(key, val) -> Cell
     let put_fn = scope
         .create_function(move |lua, (key, val): (Option<String>, Value)| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("put", key.as_deref().unwrap_or("<anonymous>"));
-            let payload = match lua_value_to_bytes(lua, val) {
-                Ok(bytes) => bytes,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-            let cell = match c.store.put(key, &payload) {
-                Ok(cell) => cell,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            cell_to_lua(lua, &cell, &payload)
+            let mut c = enter_syscall(ctx)?;
+            syscall_put(lua, &mut c, key, val).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("put", put_fn).map_err(map_setup_err)?;
@@ -119,71 +160,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // query(filter) -> Cell[]
     let query_fn = scope
         .create_function(move |lua, filter_opt: Option<Table>| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("query", "filter");
-
-            let parsed = match parse_query_table(filter_opt) {
-                Ok(p) => p,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let cells = match parsed.pin_mode {
-                PinMode::ExplicitIds(ids) if !parsed.has_filter_fields => {
-                    let mut out = Vec::with_capacity(ids.len());
-                    for id in ids {
-                        let cell = match c.store.peek(id) {
-                            Some(cell) => cell.clone(),
-                            None => {
-                                return Err(c.stash_error(VmError::Store(
-                                    StoreError::CellNotFound(id),
-                                )));
-                            }
-                        };
-                        c.pin_id(id);
-                        out.push(cell);
-                    }
-                    out
-                }
-                PinMode::ExplicitIds(ids) => {
-                    for id in ids {
-                        if c.store.peek(id).is_none() {
-                            return Err(
-                                c.stash_error(VmError::Store(StoreError::CellNotFound(id)))
-                            );
-                        }
-                        c.pin_id(id);
-                    }
-                    match c.store.query(&parsed.filter) {
-                        Ok(cells) => cells,
-                        Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                    }
-                }
-                PinMode::PinMatched => {
-                    let cells = match c.store.query(&parsed.filter) {
-                        Ok(cells) => cells,
-                        Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                    };
-                    for cell in &cells {
-                        c.pin_id(cell.id());
-                    }
-                    cells
-                }
-                PinMode::None => match c.store.query(&parsed.filter) {
-                    Ok(cells) => cells,
-                    Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                },
-            };
-
-            let result = lua.create_table()?;
-            for (idx, cell) in cells.iter().enumerate() {
-                let payload = match c.store.read_blob(cell.payload_ref()) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                };
-                let tbl = cell_to_lua(lua, cell, &payload)?;
-                result.set(idx + 1, tbl)?;
-            }
-            Ok(result)
+            let mut c = enter_syscall(ctx)?;
+            syscall_query(lua, &mut c, filter_opt).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("query", query_fn).map_err(map_setup_err)?;
@@ -191,13 +169,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // fork(name) -> Timeline
     let fork_fn = scope
         .create_function(move |lua, name: String| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("fork", &name);
-            let timeline = match c.store.fork(name) {
-                Ok(t) => t,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            timeline_to_lua(lua, &timeline)
+            let mut c = enter_syscall(ctx)?;
+            syscall_fork(lua, &mut c, name).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("fork", fork_fn).map_err(map_setup_err)?;
@@ -205,49 +178,19 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // checkout(name) -> Timeline
     let checkout_fn = scope
         .create_function(move |lua, name: String| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("checkout", &name);
-            let timeline = match c.store.checkout(&name) {
-                Ok(t) => t.clone(),
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            timeline_to_lua(lua, &timeline)
+            let mut c = enter_syscall(ctx)?;
+            syscall_checkout(lua, &mut c, name).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
-    globals.set("checkout", checkout_fn).map_err(map_setup_err)?;
+    globals
+        .set("checkout", checkout_fn)
+        .map_err(map_setup_err)?;
 
     // merge(branch [, opts]) -> MergeReport
     let merge_fn = scope
         .create_function(move |lua, (branch, opts): (String, Option<Table>)| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("merge", &branch);
-
-            let targets = match extract_optional_cell_id_list("merge", opts.as_ref(), "targets") {
-                Ok(t) => t,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let report = match targets {
-                Some(t) => c.store.merge_with_targets(&branch, &t),
-                None => c.store.merge(&branch),
-            };
-            let report = match report {
-                Ok(r) => r,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-
-            let tbl = lua.create_table()?;
-            let merged = lua.create_table()?;
-            for (idx, cid) in report.merged_cells.iter().enumerate() {
-                merged.set(idx + 1, cid.to_string())?;
-            }
-            let invalidated = lua.create_table()?;
-            for (idx, cid) in report.invalidated_parent_cells.iter().enumerate() {
-                invalidated.set(idx + 1, cid.to_string())?;
-            }
-            tbl.set("merged_cells", merged)?;
-            tbl.set("invalidated_parent_cells", invalidated)?;
-            Ok(tbl)
+            let mut c = enter_syscall(ctx)?;
+            syscall_merge(lua, &mut c, branch, opts).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("merge", merge_fn).map_err(map_setup_err)?;
@@ -255,48 +198,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // act(action, args) -> Cell (Observed)
     let act_fn = scope
         .create_function(move |lua, (action, args_val): (String, Option<Value>)| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("act", &action);
-
-            let caps = c.store.active_timeline().capabilities().clone();
-            if !caps.allows_act_verb(&action) {
-                return Err(c.stash_error(VmError::CapabilityDenied {
-                    kind: CapabilityKind::ActVerb,
-                    target: action,
-                }));
-            }
-
-            let args_json = match args_val {
-                Some(v) if !matches!(v, Value::Nil) => lua
-                    .from_value::<serde_json::Value>(v)
-                    .map_err(|e| VmError::InvalidArgument {
-                        syscall: "act".to_owned(),
-                        detail: format!("could not convert args to JSON: {e}"),
-                    }),
-                _ => Ok(serde_json::Value::Null),
-            };
-            let args_json = match args_json {
-                Ok(v) => v,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let request = ActionRequest {
-                action,
-                args: args_json,
-            };
-            let output = match c.host.actions.execute(&request, &caps) {
-                Ok(out) => out,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let cell = match c
-                .store
-                .put_observed(output.key, &output.payload, Vec::new())
-            {
-                Ok(cell) => cell,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
-            cell_to_lua(lua, &cell, &output.payload)
+            let mut c = enter_syscall(ctx)?;
+            syscall_act(lua, &mut c, action, args_val).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("act", act_fn).map_err(map_setup_err)?;
@@ -304,89 +207,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // verify(oracle, opts) -> { passed, summary, promoted_cell }
     let verify_fn = scope
         .create_function(move |lua, (oracle, opts_tbl): (String, Option<Table>)| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("verify", &oracle);
-
-            let caps = c.store.active_timeline().capabilities().clone();
-            if !caps.allows_oracle(&oracle) {
-                return Err(c.stash_error(VmError::CapabilityDenied {
-                    kind: CapabilityKind::Oracle,
-                    target: oracle,
-                }));
-            }
-
-            let target_id = match extract_verify_target(opts_tbl.as_ref()) {
-                Ok(t) => t,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let target_hash = match target_id {
-                Some(cid) => match c.store.peek(cid) {
-                    Some(cell) => Some(cell.hash()),
-                    None => {
-                        return Err(c.stash_error(VmError::Store(StoreError::CellNotFound(cid))));
-                    }
-                },
-                None => None,
-            };
-
-            let opts_json = match opts_tbl {
-                Some(t) => lua
-                    .from_value::<serde_json::Value>(Value::Table(t))
-                    .map_err(|e| VmError::InvalidArgument {
-                        syscall: "verify".to_owned(),
-                        detail: format!("could not convert opts to JSON: {e}"),
-                    }),
-                None => Ok(serde_json::Value::Null),
-            };
-            let opts_json = match opts_json {
-                Ok(v) => v,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let request = OracleRequest {
-                oracle: oracle.clone(),
-                target_cell_id: target_id,
-                target_cell_hash: target_hash,
-                opts: opts_json,
-            };
-
-            let outcome = match c.host.oracles.verify(&request, &caps) {
-                Ok(out) => out,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let promoted_cell = if outcome.passed {
-                if let (Some(cid), Some(input_hash)) = (target_id, target_hash) {
-                    let receipt = Receipt {
-                        oracle,
-                        oracle_hash: outcome.oracle_hash,
-                        input_hash,
-                        timestamp: outcome.timestamp,
-                        output_summary: outcome.summary.clone(),
-                    };
-                    match c.store.promote(cid, receipt) {
-                        Ok(cell) => Some(cell),
-                        Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let res_tbl = lua.create_table()?;
-            res_tbl.set("passed", outcome.passed)?;
-            res_tbl.set("summary", outcome.summary)?;
-            if let Some(cell) = promoted_cell {
-                let payload = match c.store.read_blob(cell.payload_ref()) {
-                    Ok(bytes) => bytes,
-                    Err(err) => return Err(c.stash_error(VmError::Store(err))),
-                };
-                res_tbl.set("promoted_cell", cell_to_lua(lua, &cell, &payload)?)?;
-            }
-            Ok(res_tbl)
+            let mut c = enter_syscall(ctx)?;
+            syscall_verify(lua, &mut c, oracle, opts_tbl).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("verify", verify_fn).map_err(map_setup_err)?;
@@ -394,7 +216,7 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // reply(text)
     let reply_fn = scope
         .create_function(move |_, text: String| {
-            let mut c = borrow_ctx(ctx)?;
+            let mut c = enter_syscall(ctx)?;
             c.record_syscall("reply", format!("{} bytes", text.len()));
             c.replies.push(text);
             Ok(())
@@ -405,15 +227,14 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // done(summary) — persists final cell and halts the turn cleanly
     let done_fn = scope
         .create_function(move |_, summary: String| {
-            let mut c = borrow_ctx(ctx)?;
+            let mut c = enter_syscall(ctx)?;
             c.record_syscall("done", &summary);
-            let cell = match c.store.put(Some("done".to_owned()), summary.as_bytes()) {
-                Ok(cell) => cell,
-                Err(err) => return Err(c.stash_error(VmError::Store(err))),
-            };
+            let cell = c
+                .store
+                .put(Some("done".to_owned()), summary.as_bytes())
+                .map_err(|e| to_lua_err(VmError::Store(e)))?;
             c.done_cell = Some(cell);
-            c.done_signaled = true;
-            Err::<(), mlua::Error>(mlua::Error::RuntimeError(DONE_SENTINEL.to_owned()))
+            Err::<(), mlua::Error>(mlua::Error::external(DoneSignal))
         })
         .map_err(map_setup_err)?;
     globals.set("done", done_fn).map_err(map_setup_err)?;
@@ -421,74 +242,8 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // spawn(opts) -> Handle
     let spawn_fn = scope
         .create_function(move |lua, opts: Table| {
-            let mut c = borrow_ctx(ctx)?;
-            let name: String = opts.get("name").map_err(|_| {
-                c.stash_error(VmError::InvalidArgument {
-                    syscall: "spawn".to_owned(),
-                    detail: "missing required string field 'name'".to_owned(),
-                })
-            })?;
-            c.record_syscall("spawn", &name);
-
-            let parent = c.store.active_timeline();
-            let req_caps = match opts.get::<Option<Value>>("capabilities")? {
-                Some(v) if !matches!(v, Value::Nil) => lua
-                    .from_value::<CapabilitySet>(v)
-                    .map_err(|e| VmError::InvalidArgument {
-                        syscall: "spawn".to_owned(),
-                        detail: format!("invalid 'capabilities': {e}"),
-                    }),
-                _ => {
-                    let mut inherited = parent.capabilities().clone();
-                    inherited.max_fork_depth = inherited.max_fork_depth.saturating_sub(1);
-                    Ok(inherited)
-                }
-            };
-            let req_caps = match req_caps {
-                Ok(v) => v,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let req_budget = match opts.get::<Option<Value>>("budget")? {
-                Some(v) if !matches!(v, Value::Nil) => lua
-                    .from_value::<BudgetLimits>(v)
-                    .map_err(|e| VmError::InvalidArgument {
-                        syscall: "spawn".to_owned(),
-                        detail: format!("invalid 'budget': {e}"),
-                    }),
-                _ => Ok(parent.budget().remaining()),
-            };
-            let req_budget = match req_budget {
-                Ok(v) => v,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            // Enforce strict capability & budget attenuation before invoking host spawner.
-            let attenuated = match parent.spawn_child(&name, &req_caps, req_budget) {
-                Ok(child) => child,
-                Err(err) => return Err(c.stash_error(VmError::Core(err))),
-            };
-
-            let prompt: Option<String> = opts.get("prompt").unwrap_or(None);
-            let model: Option<String> = opts.get("model").unwrap_or(None);
-
-            let request = SpawnRequest {
-                name: attenuated.name().to_owned(),
-                capabilities: attenuated.capabilities().clone(),
-                budget: attenuated.budget().limits(),
-                prompt,
-                model,
-            };
-
-            let handle = match c.host.spawner.spawn(&request) {
-                Ok(h) => h,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let tbl = lua.create_table()?;
-            tbl.set("id", handle.id)?;
-            tbl.set("timeline", handle.timeline)?;
-            Ok(tbl)
+            let mut c = enter_syscall(ctx)?;
+            syscall_spawn(lua, &mut c, opts).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
     globals.set("spawn", spawn_fn).map_err(map_setup_err)?;
@@ -496,70 +251,411 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
     // await_all(h1, h2, ...) -> Cell...
     let await_fn = scope
         .create_function(move |lua, args: MultiValue| {
-            let mut c = borrow_ctx(ctx)?;
-            c.record_syscall("await_all", format!("{} handles", args.len()));
-
-            let mut handles = Vec::with_capacity(args.len());
-            for val in args {
-                let tbl = match val {
-                    Value::Table(t) => t,
-                    _ => {
-                        return Err(c.stash_error(VmError::InvalidArgument {
-                            syscall: "await_all".to_owned(),
-                            detail: "every argument must be a spawn handle table".to_owned(),
-                        }));
-                    }
-                };
-                let id: String = tbl.get("id").map_err(|_| {
-                    c.stash_error(VmError::InvalidArgument {
-                        syscall: "await_all".to_owned(),
-                        detail: "spawn handle missing 'id'".to_owned(),
-                    })
-                })?;
-                let timeline: String = tbl.get("timeline").map_err(|_| {
-                    c.stash_error(VmError::InvalidArgument {
-                        syscall: "await_all".to_owned(),
-                        detail: "spawn handle missing 'timeline'".to_owned(),
-                    })
-                })?;
-                handles.push(SpawnHandle { id, timeline });
-            }
-
-            let cells = match c.host.spawner.await_all(&handles) {
-                Ok(cells) => cells,
-                Err(err) => return Err(c.stash_error(err)),
-            };
-
-            let mut results = MultiValue::new();
-            for cell in &cells {
-                let payload = c
-                    .store
-                    .read_blob(cell.payload_ref())
-                    .unwrap_or_default();
-                results.push_back(Value::Table(cell_to_lua(lua, cell, &payload)?));
-            }
-            Ok(results)
+            let mut c = enter_syscall(ctx)?;
+            syscall_await_all(lua, &mut c, args).map_err(to_lua_err)
         })
         .map_err(map_setup_err)?;
-    globals.set("await_all", await_fn).map_err(map_setup_err)?;
+    globals
+        .set("await_all", await_fn)
+        .map_err(map_setup_err)?;
 
     Ok(())
 }
 
-fn borrow_ctx<'a, 'ctx, 'h>(
+// ---------------------------------------------------------------------------
+// Typed Rust syscall implementations
+// ---------------------------------------------------------------------------
+
+fn syscall_get(lua: &Lua, c: &mut TurnContext<'_, '_>, id_str: String) -> Result<Table, VmError> {
+    c.record_syscall("get", &id_str);
+    let id = parse_cell_id("get", &id_str)?;
+    let cell = c.store.get(id)?;
+    let payload = c.store.read_blob(cell.payload_ref())?;
+    cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)
+}
+
+fn syscall_put(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    key: Option<String>,
+    val: Value,
+) -> Result<Table, VmError> {
+    c.record_syscall("put", key.as_deref().unwrap_or("<anonymous>"));
+    let payload = lua_value_to_bytes(lua, val)?;
+    let cell = c.store.put(key, &payload)?;
+    cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)
+}
+
+fn syscall_query(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    filter_opt: Option<Table>,
+) -> Result<Table, VmError> {
+    c.record_syscall("query", "filter");
+    let parsed = parse_query_table(filter_opt)?;
+
+    let cells = match parsed.pin_mode {
+        PinMode::ExplicitIds(ids) if !parsed.has_filter_fields => {
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let cell = c
+                    .store
+                    .peek(id)
+                    .cloned()
+                    .ok_or(StoreError::CellNotFound(id))?;
+                c.pin_id(id);
+                out.push(cell);
+            }
+            out
+        }
+        PinMode::ExplicitIds(ids) => {
+            for id in ids {
+                if c.store.peek(id).is_none() {
+                    return Err(VmError::Store(StoreError::CellNotFound(id)));
+                }
+                c.pin_id(id);
+            }
+            c.store.query(&parsed.filter)?
+        }
+        PinMode::PinMatched => {
+            let cells = c.store.query(&parsed.filter)?;
+            for cell in &cells {
+                c.pin_id(cell.id());
+            }
+            cells
+        }
+        PinMode::None => c.store.query(&parsed.filter)?,
+    };
+
+    let result = lua.create_table().map_err(map_lua_err)?;
+    for (idx, cell) in cells.iter().enumerate() {
+        let payload = c.store.read_blob(cell.payload_ref())?;
+        let tbl = cell_to_lua(lua, cell, &payload).map_err(map_lua_err)?;
+        result.set(idx + 1, tbl).map_err(map_lua_err)?;
+    }
+    Ok(result)
+}
+
+fn syscall_fork(lua: &Lua, c: &mut TurnContext<'_, '_>, name: String) -> Result<Table, VmError> {
+    c.record_syscall("fork", &name);
+    let timeline = c.store.fork(name)?;
+    timeline_to_lua(lua, &timeline).map_err(map_lua_err)
+}
+
+fn syscall_checkout(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    name: String,
+) -> Result<Table, VmError> {
+    c.record_syscall("checkout", &name);
+
+    // Prevent privilege escalation: a turn may only navigate within its starting
+    // timeline and descendants forked beneath it—never up to a parent or sibling.
+    let allowed = c
+        .store
+        .is_timeline_descendant_or_eq(&c.turn_root_timeline, &name)?;
+    if !allowed {
+        return Err(VmError::TimelineAccessDenied {
+            turn_root: c.turn_root_timeline.clone(),
+            target: name,
+        });
+    }
+
+    let timeline = c.store.checkout(&name)?.clone();
+    timeline_to_lua(lua, &timeline).map_err(map_lua_err)
+}
+
+fn syscall_merge(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    branch: String,
+    opts: Option<Table>,
+) -> Result<Table, VmError> {
+    c.record_syscall("merge", &branch);
+    let targets = extract_optional_cell_id_list("merge", opts.as_ref(), "targets")?;
+
+    let report = match targets {
+        Some(t) => c.store.merge_with_targets(&branch, &t)?,
+        None => c.store.merge(&branch)?,
+    };
+
+    let tbl = lua.create_table().map_err(map_lua_err)?;
+    let merged = lua.create_table().map_err(map_lua_err)?;
+    for (idx, cid) in report.merged_cells.iter().enumerate() {
+        merged.set(idx + 1, cid.to_string()).map_err(map_lua_err)?;
+    }
+    let invalidated = lua.create_table().map_err(map_lua_err)?;
+    for (idx, cid) in report.invalidated_parent_cells.iter().enumerate() {
+        invalidated
+            .set(idx + 1, cid.to_string())
+            .map_err(map_lua_err)?;
+    }
+    tbl.set("merged_cells", merged).map_err(map_lua_err)?;
+    tbl.set("invalidated_parent_cells", invalidated)
+        .map_err(map_lua_err)?;
+    Ok(tbl)
+}
+
+fn syscall_act(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    action: String,
+    args_val: Option<Value>,
+) -> Result<Table, VmError> {
+    c.record_syscall("act", &action);
+
+    let active_caps = c.store.active_timeline().capabilities().clone();
+    if !c.turn_capabilities.allows_act_verb(&action) || !active_caps.allows_act_verb(&action) {
+        return Err(VmError::CapabilityDenied {
+            kind: CapabilityKind::ActVerb,
+            target: action,
+        });
+    }
+
+    let args_json = match args_val {
+        Some(v) if !matches!(v, Value::Nil) => {
+            lua.from_value::<serde_json::Value>(v)
+                .map_err(|e| VmError::InvalidArgument {
+                    syscall: "act".to_owned(),
+                    detail: format!("could not convert args to JSON: {e}"),
+                })?
+        }
+        _ => serde_json::Value::Null,
+    };
+
+    let request = ActionRequest {
+        action,
+        args: args_json,
+    };
+    let output = c.host.actions.execute(&request, &active_caps)?;
+    let cell = c
+        .store
+        .put_observed(output.key, &output.payload, Vec::new())?;
+    cell_to_lua(lua, &cell, &output.payload).map_err(map_lua_err)
+}
+
+fn syscall_verify(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    oracle: String,
+    opts_tbl: Option<Table>,
+) -> Result<Table, VmError> {
+    c.record_syscall("verify", &oracle);
+
+    let active_caps = c.store.active_timeline().capabilities().clone();
+    if !c.turn_capabilities.allows_oracle(&oracle) || !active_caps.allows_oracle(&oracle) {
+        return Err(VmError::CapabilityDenied {
+            kind: CapabilityKind::Oracle,
+            target: oracle,
+        });
+    }
+
+    let target_id = extract_verify_target(opts_tbl.as_ref())?;
+    let target_hash = match target_id {
+        Some(cid) => {
+            let cell = c.store.peek(cid).ok_or(StoreError::CellNotFound(cid))?;
+            Some(cell.hash())
+        }
+        None => None,
+    };
+
+    let opts_json = match opts_tbl {
+        Some(t) => lua
+            .from_value::<serde_json::Value>(Value::Table(t))
+            .map_err(|e| VmError::InvalidArgument {
+                syscall: "verify".to_owned(),
+                detail: format!("could not convert opts to JSON: {e}"),
+            })?,
+        None => serde_json::Value::Null,
+    };
+
+    let request = OracleRequest {
+        oracle: oracle.clone(),
+        target_cell_id: target_id,
+        target_cell_hash: target_hash,
+        opts: opts_json,
+    };
+    let outcome = c.host.oracles.verify(&request, &active_caps)?;
+
+    let promoted_cell = if outcome.passed {
+        if let (Some(cid), Some(input_hash)) = (target_id, target_hash) {
+            let receipt = Receipt {
+                oracle,
+                oracle_hash: outcome.oracle_hash,
+                input_hash,
+                timestamp: outcome.timestamp,
+                output_summary: outcome.summary.clone(),
+            };
+            Some(c.store.promote(cid, receipt)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let res_tbl = lua.create_table().map_err(map_lua_err)?;
+    res_tbl.set("passed", outcome.passed).map_err(map_lua_err)?;
+    res_tbl
+        .set("summary", outcome.summary)
+        .map_err(map_lua_err)?;
+    if let Some(cell) = promoted_cell {
+        let payload = c.store.read_blob(cell.payload_ref())?;
+        let lua_cell = cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)?;
+        res_tbl
+            .set("promoted_cell", lua_cell)
+            .map_err(map_lua_err)?;
+    }
+    Ok(res_tbl)
+}
+
+fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<Table, VmError> {
+    let name = opt_string_field("spawn", &opts, "name")?.ok_or_else(|| VmError::InvalidArgument {
+        syscall: "spawn".to_owned(),
+        detail: "missing required string field 'name'".to_owned(),
+    })?;
+    c.record_syscall("spawn", &name);
+
+    let parent = c.store.active_timeline();
+    let req_caps = match opts.get::<Value>("capabilities").map_err(map_lua_err)? {
+        Value::Nil => {
+            let mut inherited = parent.capabilities().clone();
+            inherited.max_fork_depth = inherited.max_fork_depth.saturating_sub(1);
+            inherited
+        }
+        v => lua
+            .from_value::<CapabilitySet>(v)
+            .map_err(|e| VmError::InvalidArgument {
+                syscall: "spawn".to_owned(),
+                detail: format!("invalid 'capabilities': {e}"),
+            })?,
+    };
+
+    let req_budget = match opts.get::<Value>("budget").map_err(map_lua_err)? {
+        Value::Nil => parent.budget().remaining(),
+        v => lua
+            .from_value::<BudgetLimits>(v)
+            .map_err(|e| VmError::InvalidArgument {
+                syscall: "spawn".to_owned(),
+                detail: format!("invalid 'budget': {e}"),
+            })?,
+    };
+
+    // Enforce strict attenuation against both the active timeline and turn principal ceiling.
+    let attenuated = parent.spawn_child(&name, &req_caps, req_budget)?;
+    let _ = c.turn_capabilities.attenuate(attenuated.capabilities())?;
+
+    let prompt = opt_string_field("spawn", &opts, "prompt")?;
+    let model = opt_string_field("spawn", &opts, "model")?;
+
+    let request = SpawnRequest {
+        name: attenuated.name().to_owned(),
+        capabilities: attenuated.capabilities().clone(),
+        budget: attenuated.budget().limits(),
+        prompt,
+        model,
+    };
+
+    let handle = c.host.spawner.spawn(&request)?;
+    let tbl = lua.create_table().map_err(map_lua_err)?;
+    tbl.set("id", handle.id).map_err(map_lua_err)?;
+    tbl.set("timeline", handle.timeline).map_err(map_lua_err)?;
+    Ok(tbl)
+}
+
+fn syscall_await_all(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    args: MultiValue,
+) -> Result<MultiValue, VmError> {
+    c.record_syscall("await_all", format!("{} handles", args.len()));
+
+    let mut handles = Vec::with_capacity(args.len());
+    for val in args {
+        let tbl = match val {
+            Value::Table(t) => t,
+            _ => {
+                return Err(VmError::InvalidArgument {
+                    syscall: "await_all".to_owned(),
+                    detail: "every argument must be a spawn handle table".to_owned(),
+                });
+            }
+        };
+        let id = opt_string_field("await_all", &tbl, "id")?.ok_or_else(|| {
+            VmError::InvalidArgument {
+                syscall: "await_all".to_owned(),
+                detail: "spawn handle missing string field 'id'".to_owned(),
+            }
+        })?;
+        let timeline = opt_string_field("await_all", &tbl, "timeline")?.ok_or_else(|| {
+            VmError::InvalidArgument {
+                syscall: "await_all".to_owned(),
+                detail: "spawn handle missing string field 'timeline'".to_owned(),
+            }
+        })?;
+        handles.push(SpawnHandle { id, timeline });
+    }
+
+    let cells = c.host.spawner.await_all(&handles)?;
+    let mut results = MultiValue::new();
+    for cell in &cells {
+        let payload = c.store.read_blob(cell.payload_ref())?;
+        let lua_cell = cell_to_lua(lua, cell, &payload).map_err(map_lua_err)?;
+        results.push_back(Value::Table(lua_cell));
+    }
+    Ok(results)
+}
+
+// ---------------------------------------------------------------------------
+// Marshaling & strict option-table validation helpers
+// ---------------------------------------------------------------------------
+
+fn enter_syscall<'a, 'ctx, 'h>(
     ctx: &'a RefCell<TurnContext<'ctx, 'h>>,
 ) -> mlua::Result<std::cell::RefMut<'a, TurnContext<'ctx, 'h>>> {
     let guard = ctx
         .try_borrow_mut()
         .map_err(|e| mlua::Error::RuntimeError(format!("re-entrant syscall borrow error: {e}")))?;
-    if guard.done_signaled {
-        return Err(mlua::Error::RuntimeError(DONE_SENTINEL.to_owned()));
+    if guard.done_cell.is_some() {
+        return Err(mlua::Error::external(DoneSignal));
     }
     Ok(guard)
 }
 
 fn map_setup_err(err: mlua::Error) -> VmError {
     VmError::RuntimeError(format!("failed to bind kernel syscall: {err}"))
+}
+
+fn map_lua_err(err: mlua::Error) -> VmError {
+    VmError::RuntimeError(err.to_string())
+}
+
+fn opt_string_field(syscall: &str, tbl: &Table, key: &str) -> Result<Option<String>, VmError> {
+    match tbl.get::<Value>(key).map_err(map_lua_err)? {
+        Value::Nil => Ok(None),
+        Value::String(s) => s
+            .to_str()
+            .map(|st| Some(st.to_owned()))
+            .map_err(|e| VmError::InvalidArgument {
+                syscall: syscall.to_owned(),
+                detail: format!("field '{key}' must be valid UTF-8 string: {e}"),
+            }),
+        other => Err(VmError::InvalidArgument {
+            syscall: syscall.to_owned(),
+            detail: format!("field '{key}' must be a string, got {}", other.type_name()),
+        }),
+    }
+}
+
+fn opt_bool_field(syscall: &str, tbl: &Table, key: &str) -> Result<Option<bool>, VmError> {
+    match tbl.get::<Value>(key).map_err(map_lua_err)? {
+        Value::Nil => Ok(None),
+        Value::Boolean(b) => Ok(Some(b)),
+        other => Err(VmError::InvalidArgument {
+            syscall: syscall.to_owned(),
+            detail: format!("field '{key}' must be a boolean, got {}", other.type_name()),
+        }),
+    }
 }
 
 fn parse_cell_id(syscall: &str, raw: &str) -> Result<CellId, VmError> {
@@ -610,6 +706,16 @@ struct ParsedQuery {
     has_filter_fields: bool,
 }
 
+const KNOWN_QUERY_KEYS: &[&str] = &[
+    "ancestors_of",
+    "descendants_of",
+    "provenance",
+    "stale_frontier",
+    "key_prefix",
+    "text_contains",
+    "pin",
+];
+
 fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
     let Some(tbl) = table_opt else {
         return Ok(ParsedQuery {
@@ -619,55 +725,101 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
         });
     };
 
+    // Reject unknown/misspelled filter keys instead of silently widening the query.
+    for pair in tbl.pairs::<Value, Value>() {
+        let (key_val, _) = pair.map_err(map_lua_err)?;
+        let key_str = match key_val {
+            Value::String(s) => s
+                .to_str()
+                .map(|st| st.to_owned())
+                .map_err(|e| VmError::InvalidArgument {
+                    syscall: "query".to_owned(),
+                    detail: format!("invalid UTF-8 filter key: {e}"),
+                })?,
+            other => {
+                return Err(VmError::InvalidArgument {
+                    syscall: "query".to_owned(),
+                    detail: format!(
+                        "query filter keys must be strings, got {}",
+                        other.type_name()
+                    ),
+                });
+            }
+        };
+        if !KNOWN_QUERY_KEYS.contains(&key_str.as_str()) {
+            return Err(VmError::InvalidArgument {
+                syscall: "query".to_owned(),
+                detail: format!("unknown query filter key '{key_str}'"),
+            });
+        }
+    }
+
     let mut filter = QueryFilter::default();
     let mut has_filter_fields = false;
 
-    if let Ok(Some(anc)) = tbl.get::<Option<String>>("ancestors_of") {
+    if let Some(anc) = opt_string_field("query", &tbl, "ancestors_of")? {
         filter.ancestors_of = Some(parse_cell_id("query", &anc)?);
         has_filter_fields = true;
     }
-    if let Ok(Some(desc)) = tbl.get::<Option<String>>("descendants_of") {
+    if let Some(desc) = opt_string_field("query", &tbl, "descendants_of")? {
         filter.descendants_of = Some(parse_cell_id("query", &desc)?);
         has_filter_fields = true;
     }
-    if let Ok(Some(prov)) = tbl.get::<Option<String>>("provenance") {
+    if let Some(prov) = opt_string_field("query", &tbl, "provenance")? {
         filter.provenance = Some(parse_provenance(&prov)?);
         has_filter_fields = true;
     }
-    if let Ok(Some(sf)) = tbl.get::<Option<bool>>("stale_frontier") {
+    if let Some(sf) = opt_bool_field("query", &tbl, "stale_frontier")? {
         filter.stale_frontier = sf;
         if sf {
             has_filter_fields = true;
         }
     }
-    if let Ok(Some(prefix)) = tbl.get::<Option<String>>("key_prefix") {
+    if let Some(prefix) = opt_string_field("query", &tbl, "key_prefix")? {
         filter.key_prefix = Some(prefix);
         has_filter_fields = true;
     }
-    if let Ok(Some(needle)) = tbl.get::<Option<String>>("text_contains") {
+    if let Some(needle) = opt_string_field("query", &tbl, "text_contains")? {
         filter.text_contains = Some(needle);
         has_filter_fields = true;
     }
 
-    let pin_mode = match tbl.get::<Value>("pin") {
-        Ok(Value::Nil) | Err(_) => PinMode::None,
-        Ok(Value::Boolean(true)) => PinMode::PinMatched,
-        Ok(Value::Boolean(false)) => PinMode::None,
-        Ok(Value::Table(pin_tbl)) => {
+    let pin_mode = match tbl.get::<Value>("pin").map_err(map_lua_err)? {
+        Value::Nil | Value::Boolean(false) => PinMode::None,
+        Value::Boolean(true) => PinMode::PinMatched,
+        Value::Table(pin_tbl) => {
             let mut ids = Vec::new();
-            for entry in pin_tbl.sequence_values::<String>() {
-                let raw = entry.map_err(|e| VmError::InvalidArgument {
-                    syscall: "query".to_owned(),
-                    detail: format!("invalid entry in 'pin' list: {e}"),
-                })?;
+            for entry in pin_tbl.sequence_values::<Value>() {
+                let val = entry.map_err(map_lua_err)?;
+                let raw = match val {
+                    Value::String(s) => s
+                        .to_str()
+                        .map(|st| st.to_owned())
+                        .map_err(|e| VmError::InvalidArgument {
+                            syscall: "query".to_owned(),
+                            detail: format!("invalid UTF-8 in 'pin' list: {e}"),
+                        })?,
+                    other => {
+                        return Err(VmError::InvalidArgument {
+                            syscall: "query".to_owned(),
+                            detail: format!(
+                                "'pin' entries must be CellId strings, got {}",
+                                other.type_name()
+                            ),
+                        });
+                    }
+                };
                 ids.push(parse_cell_id("query", &raw)?);
             }
             PinMode::ExplicitIds(ids)
         }
-        Ok(_) => {
+        other => {
             return Err(VmError::InvalidArgument {
                 syscall: "query".to_owned(),
-                detail: "'pin' must be a boolean or an array of CellId strings".to_owned(),
+                detail: format!(
+                    "'pin' must be a boolean or an array of CellId strings, got {}",
+                    other.type_name()
+                ),
             });
         }
     };
@@ -687,22 +839,40 @@ fn extract_optional_cell_id_list(
     let Some(tbl) = opts else {
         return Ok(None);
     };
-    match tbl.get::<Value>(field) {
-        Ok(Value::Nil) | Err(_) => Ok(None),
-        Ok(Value::Table(list)) => {
+    match tbl.get::<Value>(field).map_err(map_lua_err)? {
+        Value::Nil => Ok(None),
+        Value::Table(list) => {
             let mut ids = Vec::new();
-            for entry in list.sequence_values::<String>() {
-                let raw = entry.map_err(|e| VmError::InvalidArgument {
-                    syscall: syscall.to_owned(),
-                    detail: format!("invalid CellId in '{field}': {e}"),
-                })?;
+            for entry in list.sequence_values::<Value>() {
+                let val = entry.map_err(map_lua_err)?;
+                let raw = match val {
+                    Value::String(s) => s
+                        .to_str()
+                        .map(|st| st.to_owned())
+                        .map_err(|e| VmError::InvalidArgument {
+                            syscall: syscall.to_owned(),
+                            detail: format!("invalid UTF-8 in '{field}': {e}"),
+                        })?,
+                    other => {
+                        return Err(VmError::InvalidArgument {
+                            syscall: syscall.to_owned(),
+                            detail: format!(
+                                "'{field}' entries must be CellId strings, got {}",
+                                other.type_name()
+                            ),
+                        });
+                    }
+                };
                 ids.push(parse_cell_id(syscall, &raw)?);
             }
             Ok(Some(ids))
         }
-        Ok(_) => Err(VmError::InvalidArgument {
+        other => Err(VmError::InvalidArgument {
             syscall: syscall.to_owned(),
-            detail: format!("'{field}' must be an array of CellId strings"),
+            detail: format!(
+                "'{field}' must be an array of CellId strings, got {}",
+                other.type_name()
+            ),
         }),
     }
 }
@@ -711,10 +881,10 @@ fn extract_verify_target(opts: Option<&Table>) -> Result<Option<CellId>, VmError
     let Some(tbl) = opts else {
         return Ok(None);
     };
-    if let Ok(Some(raw)) = tbl.get::<Option<String>>("promotes") {
+    if let Some(raw) = opt_string_field("verify", tbl, "promotes")? {
         return Ok(Some(parse_cell_id("verify", &raw)?));
     }
-    if let Ok(Some(raw)) = tbl.get::<Option<String>>("target") {
+    if let Some(raw) = opt_string_field("verify", tbl, "target")? {
         return Ok(Some(parse_cell_id("verify", &raw)?));
     }
     Ok(None)
@@ -738,9 +908,9 @@ fn cell_to_lua(lua: &Lua, cell: &Cell, payload: &[u8]) -> mlua::Result<Table> {
         tbl.set("key", key)?;
     }
     tbl.set("payload_ref", cell.payload_ref().to_string())?;
-    let payload_str = String::from_utf8_lossy(payload).into_owned();
-    tbl.set("value", payload_str.as_str())?;
-    tbl.set("payload", payload_str)?;
+    let payload_lua = lua.create_string(payload)?;
+    tbl.set("value", payload_lua.clone())?;
+    tbl.set("payload", payload_lua)?;
     tbl.set("provenance", provenance_str(cell.provenance()))?;
 
     let deps = lua.create_table()?;

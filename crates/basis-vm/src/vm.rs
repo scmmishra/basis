@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::HostCallbacks;
 use crate::sandbox::{arm_sandbox, create_stripped_luau, is_memory_error, VmConfig};
-use crate::syscalls::{bind_syscalls, TurnContext};
+use crate::syscalls::{bind_syscalls, extract_vm_error, is_done_signal, TurnContext};
 use crate::VmError;
 
 /// Audit record of a single kernel syscall invoked during a Luau turn.
@@ -69,6 +69,7 @@ impl BasisVm {
 
         let mut tripped_flag = None;
         let exec_result = lua.scope(|scope| {
+            // Bind syscalls before `arm_sandbox` because `lua.sandbox(true)` freezes globals.
             bind_syscalls(&lua, scope, &ctx)
                 .map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
 
@@ -79,7 +80,7 @@ impl BasisVm {
             lua.load(script).set_name("guest_turn").exec()
         });
 
-        let mut turn_ctx = ctx.into_inner();
+        let turn_ctx = ctx.into_inner();
 
         // Interrupt ceiling cannot be bypassed via `pcall`.
         if tripped_flag
@@ -91,20 +92,18 @@ impl BasisVm {
             });
         }
 
-        // `done(summary)` halts execution cleanly via its internal sentinel.
-        if turn_ctx.done_signaled {
-            return Ok(turn_ctx.into_outcome());
-        }
-
         match exec_result {
             Ok(()) => Ok(turn_ctx.into_outcome()),
             Err(err) => {
+                if is_done_signal(&err) {
+                    return Ok(turn_ctx.into_outcome());
+                }
                 if is_memory_error(&err) {
                     return Err(VmError::MemoryLimitExceeded {
                         limit_bytes: self.config.memory_limit_bytes,
                     });
                 }
-                if let Some(vm_err) = turn_ctx.last_error.take() {
+                if let Some(vm_err) = extract_vm_error(&err) {
                     return Err(vm_err);
                 }
                 match err {
