@@ -559,8 +559,30 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
     /// Renders the current Viewport without invoking the LLM.
     pub fn render_current_viewport(&self) -> Result<RenderedViewport, RuntimeError> {
-        let shell_network_enabled = self.config.allows_network("shell")
-            && !self.store.active_timeline().capabilities().network_hosts.is_empty();
+        let caps = self.store.active_timeline().capabilities();
+        let has_net_cap = !caps.network_hosts.is_empty();
+        let shell_network_enabled = self.config.allows_network("shell") && has_net_cap;
+        let extra_actions: Vec<String> = self
+            .config
+            .actions
+            .iter()
+            .filter(|(name, cfg)| {
+                !matches!(
+                    name.as_str(),
+                    "read_file" | "write_file" | "edit_file" | "shell"
+                ) && !matches!(cfg.approval, basis_host::ApprovalPolicy::Deny)
+                    && caps.allows_act_verb(name)
+            })
+            .map(|(name, cfg)| {
+                if cfg.parse_mcp_driver().is_some() {
+                    format!("{name}(mcp)")
+                } else if cfg.network && has_net_cap {
+                    format!("{name}(net)")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect();
         let dynamic = DynamicTurnInput {
             turn_number: self.turn_number + 1,
             budget: &self.budget,
@@ -568,6 +590,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             latest_asserted: &self.latest_asserted,
             last_turn_error: self.last_turn_error.as_deref(),
             shell_network_enabled,
+            extra_actions: &extra_actions,
         };
         render_viewport_with_cell_threshold(
             &self.store,

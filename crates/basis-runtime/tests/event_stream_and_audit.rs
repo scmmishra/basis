@@ -292,4 +292,68 @@ done("unpinned by key")
 
     assert!(matches!(rt.step_turn().await.unwrap(), StepOutcome::Done { .. }));
     assert!(rt.viewport_summary().unwrap().pins.is_empty());
+
+    // Verify custom scoped actions surface in Sandbox header & extract {placeholder} args_schema.
+    let dir2 = TempDir::new().unwrap();
+    let ws2 = dir2.path().join("workspace");
+    let store2 = ws2.join(".basis");
+    fs::create_dir_all(&ws2).unwrap();
+
+    let cfg2 = BasisConfig::from_toml_str(
+        r#"
+[actions.npm_view]
+command = ["npm", "view", "{package}", "dist-tags", "--json"]
+approval = "human"
+network = true
+description = "Inspect published npm versions"
+"#,
+    )
+    .unwrap();
+
+    let discover_script = r#"```lua
+local caps = query({ capabilities = "npm_view" })
+assert(#caps == 1)
+assert(caps[1].name == "npm_view")
+assert(caps[1].args_schema.package == "string")
+assert(string.find(caps[1].description, "network enabled", 1, true) ~= nil)
+done("discovered-npm-view")
+```"#;
+
+    let llm2 = Arc::new(MockLlm::new(vec![(discover_script, usage)]));
+    let root2 = Timeline::root(
+        "main",
+        basis_runtime::default_interactive_capabilities(&cfg2),
+        Budget::new(BudgetLimits {
+            max_tokens: 100_000,
+            max_usd_cents: 500,
+            max_wall_secs: 600,
+            max_turns: 10,
+        }),
+    )
+    .unwrap();
+    let mut rt2 = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store2,
+            workspace_root: ws2.clone(),
+            config_base_dir: ws2,
+            basis_config: cfg2,
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root2,
+        llm2,
+    )
+    .unwrap();
+
+    let vp = rt2.render_current_viewport().unwrap();
+    assert!(
+        vp.dynamic_state
+            .contains("Sandbox: mode=rw shell_net=off extra_actions=[npm_view(net)]"),
+        "expected extra_actions=[npm_view(net)] in header, got:\n{}",
+        vp.dynamic_state
+    );
+    assert!(matches!(
+        rt2.step_turn().await.unwrap(),
+        StepOutcome::Done { .. }
+    ));
 }

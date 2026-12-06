@@ -597,12 +597,20 @@ impl ActionHandler for HostActionDriver {
                     ),
                 }
             } else {
-                (
-                    cfg.description
-                        .clone()
-                        .unwrap_or_else(|| format!("Configured host action '{action_name}'")),
-                    json!({ "type": "object" }),
-                )
+                let mut desc = cfg
+                    .description
+                    .clone()
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or_else(|| format!("Configured host action '{action_name}'"));
+                if cfg.network && !capabilities.network_hosts.is_empty() {
+                    desc.push_str(" (network enabled)");
+                }
+                let schema = cfg
+                    .command
+                    .as_deref()
+                    .map(extract_template_args_schema)
+                    .unwrap_or_else(|| json!({ "type": "object" }));
+                (desc, schema)
             };
 
             seen.insert(action_name.clone());
@@ -659,6 +667,29 @@ impl ActionHandler for HostActionDriver {
                 .map_err(|e| e.into_vm_error("merge"))?;
         }
         Ok(())
+    }
+}
+
+fn extract_template_args_schema(template: &[String]) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    for token in template {
+        let mut rest = token.as_str();
+        while let Some(open) = rest.find('{') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find('}') else {
+                break;
+            };
+            let key = &after_open[..close];
+            if !key.is_empty() {
+                fields.insert(key.to_owned(), json!("string"));
+            }
+            rest = &after_open[close + 1..];
+        }
+    }
+    if fields.is_empty() {
+        json!({ "type": "object" })
+    } else {
+        serde_json::Value::Object(fields)
     }
 }
 

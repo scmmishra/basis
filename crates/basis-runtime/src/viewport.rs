@@ -155,6 +155,8 @@ pub struct DynamicTurnInput<'a> {
     pub latest_asserted: &'a [CellId],
     pub last_turn_error: Option<&'a str>,
     pub shell_network_enabled: bool,
+    /// Non-builtin `act()` actions permitted on the active timeline (e.g. `"npm_view(net)"`).
+    pub extra_actions: &'a [String],
 }
 
 /// Rendered 3-section prompt-cache-optimized Viewport.
@@ -460,7 +462,19 @@ fn format_dynamic_state(
     } else {
         "off"
     };
-    let _ = writeln!(out, "Sandbox: mode={mode_str} shell_net={net_str}");
+    let mut sandbox_line = format!("Sandbox: mode={mode_str} shell_net={net_str}");
+    if !dynamic.extra_actions.is_empty() {
+        let _ = write!(
+            sandbox_line,
+            " extra_actions=[{}]",
+            dynamic.extra_actions.join(", ")
+        );
+    }
+    if !caps.oracles.is_empty() {
+        let oracles: Vec<&str> = caps.oracles.iter().map(String::as_str).collect();
+        let _ = write!(sandbox_line, " oracles=[{}]", oracles.join(", "));
+    }
+    let _ = writeln!(out, "{sandbox_line}");
     let _ = writeln!(out, "Turn: {}", dynamic.turn_number);
     let rem = dynamic.budget.remaining();
     let _ = writeln!(
