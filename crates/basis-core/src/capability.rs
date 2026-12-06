@@ -349,10 +349,11 @@ fn scoped_name_covers(parent: &str, child: &str) -> bool {
     if parent == child || parent == "*" {
         return true;
     }
-    if let Some(prefix_without_star) = parent.strip_suffix('*')
-        && prefix_without_star.ends_with('.')
-    {
-        return child.starts_with(prefix_without_star) && child.len() > prefix_without_star.len();
+    if let Some(prefix_without_star) = parent.strip_suffix('*') {
+        if prefix_without_star.ends_with('.') {
+            return child.starts_with(prefix_without_star)
+                && child.len() > prefix_without_star.len();
+        }
     }
     false
 }
@@ -436,10 +437,10 @@ fn parse_host_pattern(raw: &str) -> Result<ParsedHost, CoreError> {
 }
 
 fn host_covers(parent: &ParsedHost, child: &ParsedHost) -> bool {
-    if let Some(parent_port) = parent.port
-        && child.port != Some(parent_port)
-    {
-        return false;
+    if let Some(parent_port) = parent.port {
+        if child.port != Some(parent_port) {
+            return false;
+        }
     }
 
     if parent.host == "*" {
