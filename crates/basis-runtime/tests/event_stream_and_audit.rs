@@ -1,0 +1,237 @@
+//! Tests for Phase 6 decoupled `RuntimeEvent` streaming, inline `ApprovalRequested`
+//! resolution, zero-double-count `basis log` audit totals on approval replay, and
+//! `ViewportSummary` / `/unpin` helpers.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fs;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use basis_core::{Budget, BudgetLimits, CapabilitySet, Timeline};
+use basis_host::{ActionConfig, ApprovalPolicy, BasisConfig, ShellSandboxMode};
+use basis_runtime::{
+    AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse, RenderedViewport, RuntimeConfig,
+    RuntimeError, RuntimeEvent, StepOutcome, TokenUsage, STATIC_SYSTEM_PROMPT,
+};
+use basis_vm::VmConfig;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn root_timeline(verbs: &[&str]) -> Timeline {
+    Timeline::root(
+        "main",
+        CapabilitySet {
+            fs_globs: set(&["**"]),
+            act_verbs: set(verbs),
+            oracles: set(&[]),
+            network_hosts: set(&[]),
+            max_fork_depth: 4,
+        },
+        Budget::new(BudgetLimits {
+            max_tokens: 100_000,
+            max_usd_cents: 500,
+            max_wall_secs: 600,
+            max_turns: 20,
+        }),
+    )
+    .unwrap()
+}
+
+struct MockLlm {
+    responses: Mutex<VecDeque<LlmResponse>>,
+}
+
+impl MockLlm {
+    fn new(scripts: Vec<(&str, TokenUsage)>) -> Self {
+        let queue = scripts
+            .into_iter()
+            .map(|(s, usage)| LlmResponse {
+                raw_text: s.to_owned(),
+                usage,
+                model: "claude-opus-5-5".to_owned(),
+            })
+            .collect();
+        Self {
+            responses: Mutex::new(queue),
+        }
+    }
+}
+
+impl LlmClient for MockLlm {
+    fn model(&self) -> &str {
+        "claude-opus-5-5"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _viewport: &'a RenderedViewport,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>> {
+        let next = self.responses.lock().unwrap().pop_front();
+        Box::pin(async move {
+            next.ok_or_else(|| RuntimeError::Config("mock LLM exhausted".to_owned()))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_stream_resolves_approval_inline_and_does_not_double_count_audit_totals() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("input.txt"), "hello").unwrap();
+
+    let mut config = BasisConfig::default();
+    config.actions.insert(
+        "write_file".to_owned(),
+        ActionConfig {
+            approval: ApprovalPolicy::Human,
+            command: None,
+            driver: None,
+            description: None,
+            timeout_secs: None,
+        },
+    );
+
+    let turn_usage = TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 200,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 3_000,
+    };
+    let expected_tokens = turn_usage.total_tokens();
+    let expected_cents = turn_usage.estimate_usd_cents("claude-opus-5-5");
+
+    let script = r#"```lua
+local c = act("read_file", { path = "input.txt" })
+query({ pin = { c.id } })
+act("write_file", { path = "approved.txt", content = "written-after-approval" })
+done("all-good")
+```"#;
+
+    let llm = Arc::new(MockLlm::new(vec![(script, turn_usage)]));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace.clone(),
+            basis_config: config,
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file", "write_file"]),
+        llm,
+    )
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+    rt.set_event_sender(Some(tx));
+
+    let consumer = tokio::spawn(async move {
+        let mut saw_started = false;
+        let mut saw_approval = false;
+        let mut saw_finished = false;
+        let mut syscalls = Vec::new();
+        let mut last_summary = None;
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                RuntimeEvent::TurnStarted { turn, timeline } => {
+                    assert_eq!(turn, 1);
+                    assert_eq!(timeline, "main");
+                    saw_started = true;
+                }
+                RuntimeEvent::SyscallCompleted(rec) => {
+                    syscalls.push(rec);
+                }
+                RuntimeEvent::ViewportUpdated(summary) => {
+                    last_summary = Some(summary);
+                }
+                RuntimeEvent::ApprovalRequested {
+                    action,
+                    args,
+                    reply_tx,
+                } => {
+                    assert_eq!(action, "write_file");
+                    assert_eq!(args["path"], "approved.txt");
+                    saw_approval = true;
+                    let _ = reply_tx.send(true);
+                }
+                RuntimeEvent::TurnFinished { outcome, usage, .. } => {
+                    assert!(matches!(*outcome, StepOutcome::Done { .. }));
+                    assert_eq!(usage, turn_usage);
+                    saw_finished = true;
+                    break;
+                }
+                RuntimeEvent::TurnError(err) => {
+                    panic!("unexpected TurnError: {err}");
+                }
+            }
+        }
+        (saw_started, saw_approval, saw_finished, syscalls, last_summary)
+    });
+
+    let outcome = rt.step_turn().await.unwrap();
+    assert!(matches!(outcome, StepOutcome::Done { .. }));
+    rt.set_event_sender(None);
+
+    let (saw_started, saw_approval, saw_finished, syscalls, last_summary) =
+        consumer.await.unwrap();
+    assert!(saw_started);
+    assert!(saw_approval);
+    assert!(saw_finished);
+    assert!(syscalls
+        .iter()
+        .any(|s| s.name == "act" && s.detail == "read_file input.txt"));
+    assert!(syscalls
+        .iter()
+        .any(|s| s.name == "act" && s.detail == "write_file approved.txt"));
+
+    let summary = last_summary.expect("ViewportUpdated emitted");
+    assert_eq!(summary.turn, 1);
+    assert_eq!(summary.cache_hit_pct, Some(75)); // 3000 / (1000 + 3000) = 75%
+    assert_eq!(summary.pins.len(), 1);
+    assert_eq!(summary.pins[0].key, "file:input.txt");
+
+    // Verify disk mutation happened cleanly after approval.
+    assert_eq!(
+        fs::read_to_string(workspace.join("approved.txt")).unwrap(),
+        "written-after-approval"
+    );
+
+    // Verify `audit.jsonl` (source of `basis log`) does NOT double-count tokens or cost on replay.
+    let audit_entries = rt.audit_log().read_all().unwrap();
+    assert_eq!(audit_entries.len(), 2);
+    assert!(matches!(
+        audit_entries[0].outcome,
+        AuditOutcomeSummary::ApprovalRequired { .. }
+    ));
+    assert!(matches!(
+        audit_entries[1].outcome,
+        AuditOutcomeSummary::Done { .. }
+    ));
+    assert_eq!(audit_entries[1].usage, TokenUsage::default());
+    assert_eq!(audit_entries[1].usd_cents, 0);
+
+    let total_audit_tokens: u64 = audit_entries.iter().map(|e| e.usage.total_tokens()).sum();
+    let total_audit_cents: u64 = audit_entries.iter().map(|e| e.usd_cents).sum();
+    assert_eq!(total_audit_tokens, expected_tokens);
+    assert_eq!(total_audit_cents, expected_cents);
+
+    // Direct /unpin helper drops the pin without spending an LLM turn.
+    assert!(rt.unpin_by_key_or_id("file:input.txt").unwrap());
+    assert!(rt.viewport_summary().unwrap().pins.is_empty());
+}
+
+#[test]
+fn static_system_prompt_contains_concrete_query_filter_example() {
+    assert!(
+        STATIC_SYSTEM_PROMPT.contains(r#"query({ provenance = "Stale", key_prefix = "claim:" })"#),
+        "static system prompt must include concrete query() filter example"
+    );
+}

@@ -565,10 +565,9 @@ fn syscall_act(
     action: String,
     args_val: Option<Value>,
 ) -> Result<Table, VmError> {
-    c.record_syscall("act", &action);
-
     let active_caps = c.store.active_timeline().capabilities().clone();
     if !c.turn_capabilities.allows_act_verb(&action) || !active_caps.allows_act_verb(&action) {
+        c.record_syscall("act", &action);
         return Err(VmError::CapabilityDenied {
             kind: CapabilityKind::ActVerb,
             target: action,
@@ -585,6 +584,9 @@ fn syscall_act(
         }
         _ => serde_json::Value::Null,
     };
+
+    let detail = format_act_syscall_detail(&action, &args_json);
+    c.record_syscall("act", detail);
 
     let request = ActionRequest {
         action,
@@ -647,6 +649,15 @@ fn syscall_verify(
         opts: opts_json,
     };
     let outcome = c.host.oracles.verify(&request, &active_caps)?;
+    if let Some(last) = c.syscalls.last_mut() {
+        if last.name == "verify" {
+            last.detail = format!(
+                "{} ({})",
+                request.oracle,
+                if outcome.passed { "pass" } else { "fail" }
+            );
+        }
+    }
 
     let promoted_cell = if outcome.passed {
         if let (Some(cid), Some(input_hash)) = (target_id, target_hash) {
@@ -937,6 +948,25 @@ fn enter_syscall<'a, 'ctx, 'h>(
         }));
     }
     Ok(guard)
+}
+
+fn format_act_syscall_detail(action: &str, args: &serde_json::Value) -> String {
+    if let Some(path) = args.get("path").and_then(serde_json::Value::as_str) {
+        return format!("{action} {path}");
+    }
+    if let Some(cmd) = args
+        .get("command")
+        .or_else(|| args.get("cmd"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let single_line = cmd.lines().next().unwrap_or(cmd).trim();
+        let truncated: String = single_line.chars().take(48).collect();
+        if single_line.chars().count() > 48 {
+            return format!("{action} {truncated}…");
+        }
+        return format!("{action} {truncated}");
+    }
+    action.to_owned()
 }
 
 fn map_setup_err(err: mlua::Error) -> VmError {

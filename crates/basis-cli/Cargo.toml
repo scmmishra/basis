@@ -15,5 +15,6 @@ basis-store = { path = "../basis-store" }
 basis-vm = { path = "../basis-vm" }
 basis-host = { path = "../basis-host" }
 basis-runtime = { path = "../basis-runtime" }
+basis-tui = { path = "../basis-tui" }
 serde_json.workspace = true
 tokio.workspace = true

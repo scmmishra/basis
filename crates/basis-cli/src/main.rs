@@ -67,6 +67,10 @@ async fn run() -> Result<(), String> {
             let readonly = args[1..].iter().any(|a| a == "--readonly");
             cmd_chat(&cwd, readonly).await
         }
+        "tui" => {
+            let readonly = args[1..].iter().any(|a| a == "--readonly");
+            cmd_tui(&cwd, readonly).await
+        }
         "log" => cmd_log(&cwd),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -85,6 +89,7 @@ fn print_usage() {
          Usage:\n  \
            basis init                Initialize .basis/ store and starter basis.toml\n  \
            basis chat [--readonly]   Start an interactive Read-Eval-Render session\n  \
+           basis tui [--readonly]    Launch the 2-column ambient terminal workbench\n  \
            basis log                 Inspect the persisted audit trail and cell provenance"
     );
 }
@@ -313,6 +318,77 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+async fn cmd_tui(cwd: &Path, readonly: bool) -> Result<(), String> {
+    let store_dir = cwd.join(".basis");
+    let config_path = cwd.join("basis.toml");
+    let config = if config_path.is_file() {
+        BasisConfig::load(&config_path).map_err(|e| format!("failed to load basis.toml: {e}"))?
+    } else {
+        BasisConfig::default()
+    };
+
+    let client = AnthropicClient::from_ant_profile(&config.llm.model, config.llm.max_tokens)
+        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+
+    let caps = if readonly {
+        readonly_capabilities()
+    } else {
+        default_interactive_capabilities(&config)
+    };
+    let root_timeline = Timeline::root("main", caps, default_session_budget())
+        .map_err(|e| format!("failed to build root timeline: {e}"))?;
+
+    let mut runtime = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: PathBuf::from(cwd),
+            config_base_dir: PathBuf::from(cwd),
+            basis_config: config.clone(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline,
+        Arc::new(client),
+    )
+    .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
+
+    if readonly {
+        runtime.store_mut().set_ephemeral_mode(true);
+        runtime
+            .checkout_root(Some(default_session_budget()))
+            .map_err(|e| format!("failed to prepare readonly session on main: {e}"))?;
+
+        let ro_caps = readonly_capabilities();
+        let active_caps = runtime.store().active_timeline().capabilities();
+        let needs_attenuation = active_caps
+            .act_verbs
+            .iter()
+            .any(|v| !ro_caps.act_verbs.contains(v))
+            || !active_caps.oracles.is_empty()
+            || !active_caps.network_hosts.is_empty();
+        if needs_attenuation {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let session_name = format!("readonly-{stamp}");
+            runtime
+                .enter_attenuated_session(&session_name, &ro_caps)
+                .map_err(|e| format!("failed to enter attenuated readonly session: {e}"))?;
+        }
+    } else {
+        runtime
+            .store_mut()
+            .update_root_capabilities(default_interactive_capabilities(&config))
+            .map_err(|e| format!("failed to refresh root capabilities from basis.toml: {e}"))?;
+        runtime
+            .checkout_root(Some(default_session_budget()))
+            .map_err(|e| format!("failed to checkout main timeline: {e}"))?;
+    }
+
+    basis_tui::run_tui(runtime).await
 }
 
 fn print_turn_stats(entry: &AuditEntry, usage: TokenUsage, usd_cents: u64, budget: &Budget) {

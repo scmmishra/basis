@@ -310,7 +310,7 @@ done("verified target.txt is still original after rollback")
     let dyn2 = &viewports[1].dynamic_state;
     assert!(dyn2.contains("Last Turn Error (Correct This Turn)"));
     assert!(dyn2.contains("simulated crash"));
-    assert!(dyn2.contains("act(edit_file)"));
+    assert!(dyn2.contains("act(edit_file"));
 
     // Verify audit trail (`basis log` source) records the failed Turn 1 error + syscall trace
     // and Turn 2's clean Done outcome.
@@ -323,7 +323,7 @@ done("verified target.txt is still original after rollback")
     assert!(audit[0]
         .syscalls
         .iter()
-        .any(|s| s.name == "act" && s.detail == "edit_file"));
+        .any(|s| s.name == "act" && s.detail.starts_with("edit_file")));
     assert!(matches!(audit[1].outcome, AuditOutcomeSummary::Done { .. }));
 }
 

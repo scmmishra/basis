@@ -3,12 +3,14 @@
 
 pub mod audit;
 pub mod error;
+pub mod events;
 pub mod llm;
 pub mod runtime;
 pub mod viewport;
 
 pub use audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
 pub use error::RuntimeError;
+pub use events::{PinnedLensSummary, RuntimeEvent, ViewportSummary};
 pub use llm::anthropic::{
     AnthropicClient, ANTHROPIC_API_VERSION, ANTHROPIC_DEFAULT_BASE_URL, OAUTH_API_BETA_HEADER,
 };

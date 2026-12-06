@@ -22,9 +22,11 @@ use basis_vm::{
 };
 
 use crate::audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
+use crate::events::{PinnedLensSummary, RuntimeEvent, ViewportSummary};
 use crate::llm::{extract_luau_block, LlmClient, TokenUsage};
 use crate::viewport::{
-    render_viewport_with_cell_threshold, DynamicTurnInput, RenderedViewport, ViewportState,
+    estimate_tokens, render_viewport_with_cell_threshold, DynamicTurnInput, RenderedViewport,
+    ViewportState,
 };
 use crate::RuntimeError;
 
@@ -101,10 +103,13 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     viewport: ViewportState,
     audit_log: AuditLog,
     turn_number: u64,
+    cumulative_input_tokens: u64,
+    cumulative_cache_read_tokens: u64,
     last_turn_error: Option<String>,
     recent_observed_or_stale: Vec<CellId>,
     latest_asserted: Vec<CellId>,
     pending_approval: Option<PendingApproval>,
+    event_tx: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
 }
 
 impl<L: LlmClient + 'static> BasisRuntime<L> {
@@ -129,12 +134,21 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         }
         let budget = *store.active_timeline().budget();
         let audit_log = AuditLog::new(runtime_cfg.store_root.join("audit.jsonl"));
-        let existing_turns = audit_log
-            .read_all()?
+        let existing_audit = audit_log.read_all()?;
+        let existing_turns = existing_audit.iter().map(|e| e.turn).max().unwrap_or(0);
+        let cumulative_input_tokens: u64 = existing_audit
             .iter()
-            .map(|e| e.turn)
-            .max()
-            .unwrap_or(0);
+            .map(|e| {
+                e.usage
+                    .input_tokens
+                    .saturating_add(e.usage.cache_creation_input_tokens)
+                    .saturating_add(e.usage.cache_read_input_tokens)
+            })
+            .sum();
+        let cumulative_cache_read_tokens: u64 = existing_audit
+            .iter()
+            .map(|e| e.usage.cache_read_input_tokens)
+            .sum();
 
         let mcp = Arc::new(Mutex::new(McpManager::new(
             runtime_cfg.basis_config.mcp_servers.clone(),
@@ -156,10 +170,13 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             viewport: ViewportState::default(),
             audit_log,
             turn_number: existing_turns,
+            cumulative_input_tokens,
+            cumulative_cache_read_tokens,
             last_turn_error: None,
             recent_observed_or_stale: Vec::new(),
             latest_asserted: Vec::new(),
             pending_approval: None,
+            event_tx: None,
         })
     }
 
@@ -197,6 +214,134 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
     #[must_use]
     pub const fn audit_log(&self) -> &AuditLog {
         &self.audit_log
+    }
+
+    /// Attaches (or clears) a [`tokio::sync::mpsc::UnboundedSender`] to receive decoupled
+    /// [`RuntimeEvent`] notifications during [`BasisRuntime::step_turn`].
+    ///
+    /// When attached, human-gated actions are resolved inline via
+    /// [`RuntimeEvent::ApprovalRequested`] instead of returning early from `step_turn()`.
+    pub fn set_event_sender(
+        &mut self,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
+    ) {
+        self.event_tx = tx;
+    }
+
+    fn emit_event(&self, event: RuntimeEvent) {
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// Computes a read-only [`ViewportSummary`] of the active timeline, spend, cache
+    /// hit rate, and pinned lenses (without mutating store state or invoking the LLM).
+    pub fn viewport_summary(&self) -> Result<ViewportSummary, RuntimeError> {
+        let active = self.store.active_timeline();
+        let caps = active.capabilities();
+        let readonly = !caps.act_verbs.iter().any(|v| v != "read_file") && caps.oracles.is_empty();
+
+        let pinned_cells = self.viewport.resolved_pinned_cells(&self.store)?;
+        let mut pins = Vec::with_capacity(pinned_cells.len());
+        let mut pinned_tokens = 0usize;
+        for cell in pinned_cells {
+            let payload = self.store.read_blob(cell.payload_ref())?;
+            let key = cell
+                .key()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cell.id().to_string());
+            let est = estimate_tokens(payload.len() + key.len() + 64);
+            pinned_tokens = pinned_tokens.saturating_add(est);
+            pins.push(PinnedLensSummary {
+                key,
+                cell_id: cell.id(),
+                provenance: cell.provenance(),
+                estimated_tokens: est,
+            });
+        }
+        pins.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.cell_id.cmp(&b.cell_id)));
+
+        let cache_hit_pct = self
+            .cumulative_cache_read_tokens
+            .saturating_mul(100)
+            .checked_div(self.cumulative_input_tokens)
+            .map(|pct| pct.min(100) as u8);
+
+        let budget_tokens = self.config.llm.viewport_token_budget;
+        Ok(ViewportSummary {
+            timeline: active.name().to_owned(),
+            readonly,
+            turn: self.turn_number,
+            total_usd_cents: self.budget.spent_usd_cents(),
+            cache_hit_pct,
+            remaining_tokens: self.budget.remaining_tokens(),
+            pinned_tokens,
+            viewport_token_budget: budget_tokens,
+            is_overflow: pinned_tokens > budget_tokens,
+            pins,
+        })
+    }
+
+    /// Returns the expanded content of all currently pinned lenses `(key, cell, text, tokens)`
+    /// for on-demand inspection (e.g. `/pins` in `basis-tui`).
+    pub fn expanded_pinned_lenses(&self) -> Result<Vec<(String, Cell, String, usize)>, RuntimeError> {
+        let pinned_cells = self.viewport.resolved_pinned_cells(&self.store)?;
+        let mut out = Vec::with_capacity(pinned_cells.len());
+        for cell in pinned_cells {
+            let payload = self.store.read_blob(cell.payload_ref())?;
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let key = cell
+                .key()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| cell.id().to_string());
+            let est = estimate_tokens(payload.len() + key.len() + 64);
+            out.push((key, cell, text, est));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id().cmp(&b.1.id())));
+        Ok(out)
+    }
+
+    /// Directly unpins a lens by logical key or [`CellId`] string without spending an LLM turn.
+    pub fn unpin_by_key_or_id(&mut self, target: &str) -> Result<bool, RuntimeError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+
+        let mut removed = self.viewport.unpin_key(trimmed);
+        if let Ok(cid) = CellId::from_str(trimmed) {
+            if self.viewport.unpin_id(cid) {
+                removed = true;
+            }
+        }
+
+        // Also remove any explicit CellId pins whose cell has a matching logical key.
+        let matching_ids: Vec<CellId> = self
+            .viewport
+            .resolved_pinned_cells(&self.store)?
+            .into_iter()
+            .filter(|c| c.key() == Some(trimmed) || c.id().to_string() == trimmed)
+            .map(|c| c.id())
+            .collect();
+        for cid in matching_ids {
+            if self.viewport.unpin_id(cid) {
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Returns the `(turn, script, syscalls)` from the most recent audited Luau turn, if any.
+    pub fn last_turn_script_and_syscalls(
+        &self,
+    ) -> Result<Option<(u64, String, Vec<SyscallRecord>)>, RuntimeError> {
+        let entries = self.audit_log.read_all()?;
+        for entry in entries.into_iter().rev() {
+            if let Some(script) = entry.script {
+                return Ok(Some((entry.turn, script, entry.syscalls)));
+            }
+        }
+        Ok(None)
     }
 
     /// Checks out `"main"`, optionally resetting `"main"`'s session [`Budget`], and
@@ -440,32 +585,73 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
     ///    On unhandled Luau errors, roll back partial disk writes and inject `last_turn_error`.
     /// 7. Pin an audit snapshot and append an [`AuditEntry`].
     pub async fn step_turn(&mut self) -> Result<StepOutcome, RuntimeError> {
-        self.budget.check_limit()?;
+        if let Err(err) = self.budget.check_limit() {
+            let rt_err = RuntimeError::Core(err);
+            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
+            return Err(rt_err);
+        }
         if self.budget.remaining_turns() == 0 {
-            return Err(RuntimeError::Core(CoreError::BudgetExceeded {
+            let rt_err = RuntimeError::Core(CoreError::BudgetExceeded {
                 resource: BudgetResource::Turns,
                 spent: self.budget.spent_turns(),
                 limit: self.budget.max_turns(),
-            }));
+            });
+            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
+            return Err(rt_err);
         }
         if self.budget.remaining_tokens() == 0 {
-            return Err(RuntimeError::Core(CoreError::BudgetExceeded {
+            let rt_err = RuntimeError::Core(CoreError::BudgetExceeded {
                 resource: BudgetResource::Tokens,
                 spent: self.budget.spent_tokens(),
                 limit: self.budget.max_tokens(),
-            }));
+            });
+            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
+            return Err(rt_err);
         }
 
-        let _ = self.check_external_disk_mutations()?;
+        if let Err(err) = self.check_external_disk_mutations() {
+            self.emit_event(RuntimeEvent::TurnError(err.to_string()));
+            return Err(err);
+        }
 
         let turn_start = Instant::now();
-        let rendered = self.render_current_viewport()?;
+        let rendered = match self.render_current_viewport() {
+            Ok(r) => r,
+            Err(err) => {
+                self.emit_event(RuntimeEvent::TurnError(err.to_string()));
+                return Err(err);
+            }
+        };
         self.turn_number += 1;
 
-        let response = self.llm.complete(&rendered).await?;
+        let active_name = self.store.active_timeline().name().to_owned();
+        self.emit_event(RuntimeEvent::TurnStarted {
+            turn: self.turn_number,
+            timeline: active_name,
+        });
+        if let Ok(summary) = self.viewport_summary() {
+            self.emit_event(RuntimeEvent::ViewportUpdated(summary));
+        }
+
+        let response = match self.llm.complete(&rendered).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.emit_event(RuntimeEvent::TurnError(err.to_string()));
+                return Err(err);
+            }
+        };
         let usage = response.usage;
         let usd_cents = usage.estimate_usd_cents(&response.model);
         let wall_secs = turn_start.elapsed().as_secs();
+
+        self.cumulative_input_tokens = self
+            .cumulative_input_tokens
+            .saturating_add(usage.input_tokens)
+            .saturating_add(usage.cache_creation_input_tokens)
+            .saturating_add(usage.cache_read_input_tokens);
+        self.cumulative_cache_read_tokens = self
+            .cumulative_cache_read_tokens
+            .saturating_add(usage.cache_read_input_tokens);
 
         let spend_res = self.budget.record_spend(BudgetSpend {
             tokens: usage.total_tokens(),
@@ -486,7 +672,9 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     message: err.to_string(),
                 },
             );
-            return Err(RuntimeError::Core(err));
+            let rt_err = RuntimeError::Core(err);
+            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
+            return Err(rt_err);
         }
 
         let script = match extract_luau_block(&response.raw_text) {
@@ -500,18 +688,138 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     Vec::new(),
                     usage,
                     usd_cents,
-                    AuditOutcomeSummary::Error { message: msg },
+                    AuditOutcomeSummary::Error { message: msg.clone() },
                 )?;
-                return Ok(StepOutcome::Continue {
+                let outcome = StepOutcome::Continue {
                     usage,
                     usd_cents,
                     audit_entry,
+                };
+                self.emit_event(RuntimeEvent::TurnError(msg));
+                if let Ok(summary) = self.viewport_summary() {
+                    self.emit_event(RuntimeEvent::ViewportUpdated(summary));
+                }
+                self.emit_event(RuntimeEvent::TurnFinished {
+                    outcome: Box::new(outcome.clone()),
+                    usage,
+                    remaining_budget: self.budget,
                 });
+                return Ok(outcome);
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                self.emit_event(RuntimeEvent::TurnError(err.to_string()));
+                return Err(err);
+            }
         };
 
-        self.execute_script_turn(script, rendered.viewport_hash, usage, usd_cents, Vec::new())
+        let mut outcome = match self.execute_script_turn(
+            script,
+            rendered.viewport_hash,
+            usage,
+            usd_cents,
+            Vec::new(),
+        ) {
+            Ok(o) => o,
+            Err(err) => {
+                self.emit_event(RuntimeEvent::TurnError(err.to_string()));
+                return Err(err);
+            }
+        };
+
+        let mut emitted_syscalls = 0usize;
+        if let Some(tx) = self.event_tx.clone() {
+            loop {
+                match &outcome {
+                    StepOutcome::ApprovalRequired {
+                        action,
+                        args,
+                        audit_entry,
+                        ..
+                    } => {
+                        // Emit any newly completed syscalls prior to the paused gated action.
+                        let completed_len = audit_entry.syscalls.len().saturating_sub(1);
+                        for rec in audit_entry
+                            .syscalls
+                            .iter()
+                            .take(completed_len)
+                            .skip(emitted_syscalls)
+                        {
+                            let _ = tx.send(RuntimeEvent::SyscallCompleted(rec.clone()));
+                        }
+                        emitted_syscalls = emitted_syscalls.max(completed_len);
+
+                        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                        if tx
+                            .send(RuntimeEvent::ApprovalRequested {
+                                action: action.clone(),
+                                args: args.clone(),
+                                reply_tx,
+                            })
+                            .is_err()
+                        {
+                            // Subscriber disappeared: surface ApprovalRequired to caller cleanly.
+                            return Ok(outcome);
+                        }
+
+                        match reply_rx.await {
+                            Ok(true) => {
+                                outcome = match self.approve_pending_action() {
+                                    Ok(next) => next,
+                                    Err(err) => {
+                                        let _ = tx.send(RuntimeEvent::TurnError(err.to_string()));
+                                        return Err(err);
+                                    }
+                                };
+                            }
+                            Ok(false) | Err(_) => {
+                                let denied_action = action.clone();
+                                let audit_entry = audit_entry.clone();
+                                self.reject_pending_action("denied by user")?;
+                                let _ = tx.send(RuntimeEvent::TurnError(format!(
+                                    "Action '{denied_action}' denied by user"
+                                )));
+                                outcome = StepOutcome::Continue {
+                                    usage: TokenUsage::default(),
+                                    usd_cents: 0,
+                                    audit_entry,
+                                };
+                                break;
+                            }
+                        }
+                    }
+                    other => {
+                        let syscalls = match other {
+                            StepOutcome::Reply { audit_entry, .. }
+                            | StepOutcome::Done { audit_entry, .. }
+                            | StepOutcome::Continue { audit_entry, .. }
+                            | StepOutcome::ApprovalRequired { audit_entry, .. } => {
+                                &audit_entry.syscalls
+                            }
+                        };
+                        for rec in syscalls.iter().skip(emitted_syscalls) {
+                            let _ = tx.send(RuntimeEvent::SyscallCompleted(rec.clone()));
+                        }
+                        if let StepOutcome::Continue { audit_entry, .. } = other {
+                            if let AuditOutcomeSummary::Error { message } = &audit_entry.outcome {
+                                let _ = tx.send(RuntimeEvent::TurnError(message.clone()));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if let Ok(summary) = self.viewport_summary() {
+                let _ = tx.send(RuntimeEvent::ViewportUpdated(summary));
+            }
+            let _ = tx.send(RuntimeEvent::TurnFinished {
+                outcome: Box::new(outcome.clone()),
+                usage,
+                remaining_budget: self.budget,
+            });
+        }
+
+        Ok(outcome)
     }
 
     /// Grants one-time human approval for the pending action and re-runs the paused

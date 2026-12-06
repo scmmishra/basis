@@ -279,7 +279,7 @@ done("Recovered cleanly after partial write rollback")
     assert!(dyn2.contains("Last Turn Error (Correct This Turn)"));
     assert!(dyn2.contains("simulated mid-turn Luau crash"));
     assert!(dyn2.contains("rolled back"));
-    assert!(dyn2.contains("act(write_file)"));
+    assert!(dyn2.contains("act(write_file"));
 }
 
 // ---------------------------------------------------------------------------
