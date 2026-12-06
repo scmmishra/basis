@@ -1,9 +1,7 @@
 # Basis v1.0 Specification
 
-**Status:** Draft
-
-**Scope:** Layer 0 Cognitive Kernel for Autonomous Agents
-
+**Status:** Draft  
+**Scope:** Layer 0 Cognitive Kernel for Autonomous Agents  
 **Stack:** Rust (Host Kernel) · Luau via `mlua` (Guest VM)
 
 ---
@@ -71,7 +69,7 @@ The Truth Engine runs inside the Rust kernel on every state transition:
 
 * **Auto-Dependency Tracking:** During a Luau turn, the kernel records every `get(id)` call in a turn-scoped read set. Any subsequent `put()` automatically attaches that read set to `depends_on`.
 * **Staleness Cascade:** If a file watcher, background process crash, or `act()` call mutates a resource backing an `Observed` cell—or if an oracle invalidates a cell—the kernel traverses the dependency graph and marks all downstream cells `Stale`, revoking any attached `Receipt`.
-* **Promotion Gates:** Only `verify()` can promote a cell from `Inferred` to `Verified`. `merge()` rejects any branch whose required target cells are not `Verified` (or have become `Stale`).
+* **Promotion Gates:** Only `verify()` can promote a cell from `Inferred` or `Observed` to `Verified`. `merge()` rejects any branch whose required target cells are not `Verified` (or have become `Stale`).
 
 ---
 
@@ -122,7 +120,7 @@ To maximize LLM prefix caching, the Viewport is strictly ordered from most stati
 
 State is disk-backed; RAM serves only as a hot working cache.
 
-* **Metadata & Graph DB (`redb` or SQLite):** Transactional store for Cell headers (`id`, `hash`, `provenance`, `depends_on`, `receipt`), Timeline pointers, and full-text search indexes for `query()`. Sessions survive crashes and reboots and can fork from any historical snapshot.
+* **Metadata & Graph DB (`redb`):** Transactional store for Cell headers (`id`, `hash`, `provenance`, `depends_on`, `receipt`), Timeline pointers, and full-text search indexes for `query()`. Sessions survive crashes and reboots and can fork from any historical snapshot.
 * **Content-Addressed Blob Store (BLAKE3):** Large payloads (file slices, test logs, diffs) are stored once as immutable blobs on disk and referenced by hash across any number of timelines.
 * **In-Memory Working Set:** Only the active timeline's graph structure and currently pinned Viewport cells stay hot in RAM, keeping `fork()` and `query()` sub-millisecond.
 * **Garbage Collection:** Dropping unmerged forks via `checkout()` leaves unreferenced blobs and orphaned cells to be swept by a periodic GC pass (respecting pinned audit snapshots).
@@ -137,7 +135,7 @@ State is disk-backed; RAM serves only as a hot working cache.
 
 ## 7. Extensibility: Oracles, Drivers, MCPs & Skills
 
-The kernel ships only minimal built-in primitives (`read_file`, `write_file`, `shell`, `spawn_process`). Domain-specific integrations live in configuration and user-space libraries.
+The kernel ships only minimal built-in primitives (`read_file`, `write_file`, `edit_file`, `shell`, `spawn_process`). Domain-specific integrations live in configuration and user-space libraries.
 
 ### Oracles & Scoped Action Drivers (`basis.toml`)
 
@@ -185,7 +183,7 @@ Every timeline carries a `CapabilitySet` and `Budget`:
 
 ### Headless Daemon (`basisd`)
 
-Manages sessions, storage, file watchers, background processes, sandboxes, MCP connections, and LLM providers. Exposes a JSON-RPC / msgpack IPC API over a Unix domain socket so any client (CLI, TUI, IDE, CI runner) can attach to live sessions, stream cell/timeline events, or fulfill human oracle prompts.
+Manages sessions, storage, file watchers, background processes, sandboxes, MCP connections, and LLM providers. Exposes a JSON-RPC 2.0 IPC API over a Unix domain socket so any client (CLI, TUI, IDE, CI runner) can attach to live sessions, stream cell/timeline events, or fulfill human oracle prompts.
 
 ### Interactive CLI Client (`basis`)
 
