@@ -1,25 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use basis_core::{
-    Budget, BudgetResource, BudgetSpend, CapabilitySet, Cell, CellId, CoreError, Hash, Provenance,
-    Timeline,
+    Budget, BudgetReservation, BudgetResource, BudgetSpend, CapabilitySet, Cell, CellId, CoreError,
+    Hash, Provenance, Timeline,
 };
 use basis_host::{
-    apply_file_mutations, BasisConfig, HostActionDriver, HostOracleRunner, OverlayManager,
-    ShellSandboxMode,
+    apply_file_mutations, BasisConfig, FileFingerprint, HostActionDriver, HostOracleRunner,
+    McpManager, OverlayManager, PatchMergeReport, ShellSandboxMode,
 };
 use basis_store::{BasisStore, BlobStore};
 use basis_vm::{
-    BasisVm, HostCallbacks, SpawnHandle, SpawnHandler, SpawnRequest, TurnOutcome, VmConfig,
-    VmError,
+    BasisVm, HostCallbacks, SpawnHandle, SpawnHandler, SpawnRequest, SyscallRecord, TurnOutcome,
+    VmConfig, VmError,
 };
 
 use crate::audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
 use crate::llm::{extract_luau_block, LlmClient, TokenUsage};
-use crate::viewport::{render_viewport, DynamicTurnInput, RenderedViewport, ViewportState};
+use crate::viewport::{
+    render_viewport_with_cell_threshold, DynamicTurnInput, RenderedViewport, ViewportState,
+};
 use crate::RuntimeError;
 
 /// Outcome of executing a single [`BasisRuntime::step_turn`].
@@ -85,6 +88,8 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     overlays: Arc<Mutex<OverlayManager>>,
     active_timeline: Arc<Mutex<String>>,
     sandbox_mode: ShellSandboxMode,
+    mcp: Arc<Mutex<McpManager>>,
+    file_fingerprints: BTreeMap<CellId, (FileFingerprint, Hash)>,
     vm: BasisVm,
     budget: Budget,
     viewport: ViewportState,
@@ -119,6 +124,10 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             .max()
             .unwrap_or(0);
 
+        let mcp = Arc::new(Mutex::new(McpManager::new(
+            runtime_cfg.basis_config.mcp_servers.clone(),
+        )));
+
         Ok(Self {
             llm,
             store,
@@ -127,6 +136,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             overlays: Arc::new(Mutex::new(overlays)),
             active_timeline: Arc::new(Mutex::new(active_name)),
             sandbox_mode: runtime_cfg.sandbox_mode,
+            mcp,
+            file_fingerprints: BTreeMap::new(),
             vm: BasisVm::new(runtime_cfg.vm_config),
             budget,
             viewport: ViewportState::default(),
@@ -203,6 +214,112 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         Ok(())
     }
 
+    /// Merges file edits from a child overlay into the active timeline's overlay using a
+    /// `.git`-safe unified patch (`git diff` + `git apply`).
+    pub fn merge_child_overlay_patch(
+        &self,
+        child_timeline: &str,
+    ) -> Result<PatchMergeReport, RuntimeError> {
+        let target = self.store.active_timeline().name().to_owned();
+        let mgr = self.overlays.lock().map_err(|_| {
+            RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+        })?;
+        Ok(mgr.merge_overlay_patch(child_timeline, &target)?)
+    }
+
+    /// Inspects all currently pinned file-backed `Observed` cells (`file:<path>`) against
+    /// the active workspace overlay using `stat` (`mtime` + `size`) with BLAKE3 fallback.
+    ///
+    /// Any out-of-band external disk edit or deletion fires `BasisStore::update_observed` /
+    /// `BasisStore::invalidate`, cascading `Stale` to downstream dependents and surfacing
+    /// affected cells in the next Viewport's Dynamic Turn State.
+    pub fn check_external_disk_mutations(&mut self) -> Result<Vec<CellId>, RuntimeError> {
+        let active_name = self.store.active_timeline().name().to_owned();
+        let pinned_cells = self.viewport.resolved_pinned_cells(&self.store)?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut cascaded_ids = Vec::new();
+        let mut seen: BTreeSet<CellId> = self.recent_observed_or_stale.iter().copied().collect();
+
+        for cell in pinned_cells {
+            if cell.provenance() != Provenance::Observed {
+                continue;
+            }
+            let Some(key) = cell.key() else {
+                continue;
+            };
+            let Some(rel_path) = key.strip_prefix("file:") else {
+                continue;
+            };
+
+            let stat_opt = {
+                let mgr = self.overlays.lock().map_err(|_| {
+                    RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+                })?;
+                mgr.stat_file(&active_name, rel_path)?
+            };
+
+            let Some(fp) = stat_opt else {
+                // File was deleted externally on disk -> invalidate Observed cell + dependents.
+                self.file_fingerprints.remove(&cell.id());
+                let invalidated = self.store.invalidate(cell.id())?;
+                for cid in invalidated {
+                    if seen.insert(cid) {
+                        self.recent_observed_or_stale.push(cid);
+                    }
+                    cascaded_ids.push(cid);
+                }
+                continue;
+            };
+
+            // Fast path: unchanged mtime+size strictly older than current second skips BLAKE3.
+            let can_skip_hash = self
+                .file_fingerprints
+                .get(&cell.id())
+                .is_some_and(|(prev_fp, _)| *prev_fp == fp && fp.mtime_secs < now_secs);
+            if can_skip_hash {
+                continue;
+            }
+
+            let disk_bytes_opt = {
+                let mgr = self.overlays.lock().map_err(|_| {
+                    RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+                })?;
+                mgr.read_file_bytes(&active_name, rel_path)?
+            };
+            let Some(disk_bytes) = disk_bytes_opt else {
+                continue;
+            };
+
+            let actual_hash = Hash::of(&disk_bytes);
+            let stored_blob = self.store.read_blob(cell.payload_ref())?;
+            let expected_hash = extract_observed_file_hash(&stored_blob);
+
+            if actual_hash != expected_hash {
+                let new_payload = build_updated_file_payload(rel_path, &stored_blob, &disk_bytes, actual_hash)?;
+                let (updated, stale_deps) = self.store.update_observed(cell.id(), &new_payload)?;
+                self.file_fingerprints
+                    .insert(updated.id(), (fp, actual_hash));
+                if seen.insert(updated.id()) {
+                    self.recent_observed_or_stale.push(updated.id());
+                }
+                for dep_id in stale_deps {
+                    if seen.insert(dep_id) {
+                        self.recent_observed_or_stale.push(dep_id);
+                    }
+                    cascaded_ids.push(dep_id);
+                }
+            } else {
+                self.file_fingerprints.insert(cell.id(), (fp, actual_hash));
+            }
+        }
+
+        Ok(cascaded_ids)
+    }
+
     /// Writes a human user prompt into the active timeline as an `Asserted` cell
     /// and stages it in the dynamic turn state for the next turn.
     pub fn submit_user_message(&mut self, text: &str) -> Result<Cell, RuntimeError> {
@@ -222,21 +339,24 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             latest_asserted: &self.latest_asserted,
             last_turn_error: self.last_turn_error.as_deref(),
         };
-        render_viewport(
+        render_viewport_with_cell_threshold(
             &self.store,
             &self.viewport,
             &dynamic,
             self.config.llm.viewport_token_budget,
+            self.config.llm.max_pinned_cell_tokens,
         )
     }
 
     /// Executes one full Read–Eval–Render turn:
-    /// 1. Render Viewport (3 deterministic sections + Overflow Manifest if needed).
-    /// 2. Call the configured [`LlmClient`] (e.g. Anthropic Messages API).
-    /// 3. Debit token/USD/wall_secs/turn spend and enforce [`Budget::check_limit`].
-    /// 4. Extract the single ```lua block (or inject a protocol correction).
-    /// 5. Evaluate synchronously in `BasisVm::eval_turn()` (keeping `basis-vm` `tokio`-free).
-    /// 6. Pin an audit snapshot and append an [`AuditEntry`].
+    /// 1. Check pinned file-backed `Observed` cells for external disk mutations (`stat` + BLAKE3).
+    /// 2. Render Viewport (3 deterministic sections + Overflow Manifest / Lens Hygiene).
+    /// 3. Call the configured [`LlmClient`] (e.g. Anthropic Messages API).
+    /// 4. Debit token/USD/wall_secs/turn spend and enforce [`Budget::check_limit`].
+    /// 5. Extract the single ```lua block (or inject a protocol correction).
+    /// 6. Snapshot active overlay and evaluate synchronously in `BasisVm::eval_turn_with_trace()`.
+    ///    On unhandled Luau errors, roll back partial disk writes and inject `last_turn_error`.
+    /// 7. Pin an audit snapshot and append an [`AuditEntry`].
     pub async fn step_turn(&mut self) -> Result<StepOutcome, RuntimeError> {
         self.budget.check_limit()?;
         if self.budget.remaining_turns() == 0 {
@@ -253,6 +373,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 limit: self.budget.max_tokens(),
             }));
         }
+
+        let _ = self.check_external_disk_mutations()?;
 
         let turn_start = Instant::now();
         let rendered = self.render_current_viewport()?;
@@ -349,21 +471,31 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
     ) -> Result<StepOutcome, RuntimeError> {
         self.last_turn_error = None;
 
-        // Keep host active timeline synced with BasisStore.
+        let active_name = self.store.active_timeline().name().to_owned();
         {
             let mut active = self.active_timeline.lock().map_err(|_| {
                 RuntimeError::Config("active timeline mutex poisoned".to_owned())
             })?;
-            *active = self.store.active_timeline().name().to_owned();
+            *active = active_name.clone();
         }
 
         let before_snapshot = self.store.active_snapshot().clone();
 
-        let mut action_driver = HostActionDriver::new(
+        // Snapshot active workspace overlay before eval_turn so any unhandled Luau error
+        // cleanly rolls back partial filesystem writes.
+        let overlay_snapshot = {
+            let mgr = self.overlays.lock().map_err(|_| {
+                RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+            })?;
+            mgr.snapshot_overlay(&active_name)?
+        };
+
+        let mut action_driver = HostActionDriver::with_mcp(
             self.config.clone(),
             Arc::clone(&self.overlays),
             Arc::clone(&self.active_timeline),
             self.sandbox_mode,
+            Arc::clone(&self.mcp),
         );
         if let Some(action_name) = approved_action {
             action_driver.approve_once(action_name);
@@ -381,9 +513,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             llm: Arc::clone(&self.llm),
             parent_store_root: self.store.root().to_path_buf(),
             parent_blobs: self.store.blob_store().clone(),
-            parent_timeline: self.store.active_timeline().name().to_owned(),
+            parent_timeline: active_name,
             parent_budget: self.budget,
-            children_spend: BudgetSpend::default(),
             config: self.config.clone(),
             config_base_dir: self.config_base_dir.clone(),
             overlays: Arc::clone(&self.overlays),
@@ -399,27 +530,39 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             spawner: &mut spawner,
         };
 
-        let eval_res = self.vm.eval_turn(&script, &mut self.store, &mut host);
-        let children_spend = spawner.children_spend;
+        let eval_res = self
+            .vm
+            .eval_turn_with_trace(&script, &mut self.store, &mut host);
+        spawner.release_unawaited_reservations();
+        self.budget = spawner.parent_budget;
         let mutations = action_driver.drain_mutations();
-        if !mutations.is_empty() {
-            let _ = apply_file_mutations(&mut self.store, &mutations)?;
-        }
-        if children_spend != BudgetSpend::default() {
-            self.budget.record_spend(children_spend)?;
-        }
-
-        self.update_recent_deltas(&before_snapshot);
 
         match eval_res {
-            Ok(turn_outcome) => self.finalize_turn_outcome(
-                turn_outcome,
-                script,
-                viewport_hash,
-                usage,
-                usd_cents,
-            ),
-            Err(VmError::ApprovalRequired { action, args }) => {
+            Ok(turn_outcome) => {
+                if let Ok(mgr) = self.overlays.lock() {
+                    mgr.discard_snapshot(overlay_snapshot);
+                }
+                if !mutations.is_empty() {
+                    let _ = apply_file_mutations(&mut self.store, &mutations)?;
+                }
+                self.update_recent_deltas(&before_snapshot);
+                self.finalize_turn_outcome(
+                    turn_outcome,
+                    script,
+                    viewport_hash,
+                    usage,
+                    usd_cents,
+                )
+            }
+            Err((VmError::ApprovalRequired { action, args }, syscalls)) => {
+                // Roll back any partial writes performed prior to the approval-gated action
+                // so replay after human approval is idempotent.
+                {
+                    let mgr = self.overlays.lock().map_err(|_| {
+                        RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+                    })?;
+                    mgr.rollback_overlay(overlay_snapshot)?;
+                }
                 self.pending_approval = Some(PendingApproval {
                     action: action.clone(),
                     script: script.clone(),
@@ -428,7 +571,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 let audit_entry = self.record_audit(
                     viewport_hash,
                     Some(script.clone()),
-                    Vec::new(),
+                    syscalls,
                     Vec::new(),
                     usage,
                     usd_cents,
@@ -445,13 +588,25 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     audit_entry,
                 })
             }
-            Err(vm_err) => {
-                let err_msg = vm_err.to_string();
+            Err((vm_err, syscalls)) => {
+                // Partial Luau Turn Recovery: roll back partial filesystem writes and inject
+                // an ephemeral last_turn_error containing both the error line and syscall trace.
+                {
+                    let mgr = self.overlays.lock().map_err(|_| {
+                        RuntimeError::Config("overlay manager mutex poisoned".to_owned())
+                    })?;
+                    mgr.rollback_overlay(overlay_snapshot)?;
+                }
+                let trace_str = format_syscall_trace(&syscalls);
+                let err_msg = format!(
+                    "Luau turn failed: {vm_err}\nPartial filesystem writes were rolled back.\nSyscalls before failure: {trace_str}"
+                );
                 self.last_turn_error = Some(err_msg.clone());
+                self.update_recent_deltas(&before_snapshot);
                 let audit_entry = self.record_audit(
                     viewport_hash,
                     Some(script),
-                    Vec::new(),
+                    syscalls,
                     Vec::new(),
                     usage,
                     usd_cents,
@@ -474,8 +629,20 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         usage: TokenUsage,
         usd_cents: u64,
     ) -> Result<StepOutcome, RuntimeError> {
+        // Expire any ephemeral pins from earlier turns before recording this turn's pins.
+        let _ = self.viewport.expire_ephemeral_pins(self.turn_number);
+
         for &cid in &outcome.pinned_lenses {
             self.viewport.pin_id(cid, self.turn_number);
+            if let Some(cell) = self.store.peek(cid) {
+                if let Some(key) = cell.key() {
+                    self.viewport.record_key_latest(key, cid);
+                }
+            }
+        }
+
+        for &cid in &outcome.ephemeral_pins {
+            self.viewport.pin_id_ephemeral(cid, self.turn_number);
             if let Some(cell) = self.store.peek(cid) {
                 if let Some(key) = cell.key() {
                     self.viewport.record_key_latest(key, cid);
@@ -597,22 +764,22 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
 struct PendingChild {
     request: SpawnRequest,
-    child_budget: Budget,
+    reservation: BudgetReservation,
     overlay_dir: PathBuf,
 }
 
 /// Fractal child timeline spawner implementing [`basis_vm::SpawnHandler`].
 ///
-/// Runs each child timeline in an isolated CoW workspace overlay with its attenuated
-/// [`CapabilitySet`] and [`Budget::sub_budget`], returning the child's final `Done` cell
-/// to the parent timeline.
+/// Reserves each child's budget up front via [`Budget::reserve`] so parallel `spawn()`
+/// siblings cannot collectively overspend the parent, strips mutating git verbs from
+/// attenuated child capabilities, runs children concurrently in `await_all()`, and
+/// refunds any unspent budget remainder back to the parent via [`Budget::release_reservation`].
 struct RuntimeSpawner<L: LlmClient + 'static> {
     llm: Arc<L>,
     parent_store_root: PathBuf,
     parent_blobs: BlobStore,
     parent_timeline: String,
     parent_budget: Budget,
-    children_spend: BudgetSpend,
     config: BasisConfig,
     config_base_dir: PathBuf,
     overlays: Arc<Mutex<OverlayManager>>,
@@ -622,27 +789,40 @@ struct RuntimeSpawner<L: LlmClient + 'static> {
     next_handle_seq: u64,
 }
 
+impl<L: LlmClient + 'static> RuntimeSpawner<L> {
+    fn release_unawaited_reservations(&mut self) {
+        let leftover = std::mem::take(&mut self.pending_children);
+        for (_, child) in leftover {
+            let _ = self
+                .parent_budget
+                .release_reservation(child.reservation, BudgetSpend::default());
+        }
+    }
+}
+
 impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
     fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnHandle, VmError> {
-        // Strictly attenuate child budget against the parent's live remaining allowance
-        // (and reserve the requested slice so concurrent children cannot oversubscribe).
-        let child_budget = self.parent_budget.sub_budget(request.budget)?;
-        self.parent_budget.record_spend(BudgetSpend {
-            tokens: request.budget.max_tokens,
-            usd_cents: request.budget.max_usd_cents,
-            wall_secs: request.budget.max_wall_secs,
-            turns: request.budget.max_turns,
-        })?;
+        // Reserve child budget up front so parallel siblings cannot oversubscribe the parent.
+        let reservation = self.parent_budget.reserve(request.budget)?;
+
+        // Strip mutating git verbs from attenuated child capabilities to prevent .git split-brain.
+        let mut child_request = request.clone();
+        child_request.capabilities.strip_mutating_git();
 
         let overlay_dir = {
             let mut mgr = self.overlays.lock().map_err(|_| VmError::HostError {
                 syscall: "spawn".to_owned(),
                 detail: "overlay manager mutex poisoned".to_owned(),
             })?;
-            let (dir, _) = mgr
-                .fork_overlay(&self.parent_timeline, &request.name)
-                .map_err(|e| e.into_vm_error("spawn"))?;
-            dir
+            match mgr.fork_overlay(&self.parent_timeline, &child_request.name) {
+                Ok((dir, _)) => dir,
+                Err(e) => {
+                    let _ = self
+                        .parent_budget
+                        .release_reservation(reservation, BudgetSpend::default());
+                    return Err(e.into_vm_error("spawn"));
+                }
+            }
         };
 
         self.next_handle_seq += 1;
@@ -650,8 +830,8 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
         self.pending_children.insert(
             id.clone(),
             PendingChild {
-                request: request.clone(),
-                child_budget,
+                request: child_request,
+                reservation,
                 overlay_dir,
             },
         );
@@ -663,8 +843,7 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
     }
 
     fn await_all(&mut self, handles: &[SpawnHandle]) -> Result<Vec<Cell>, VmError> {
-        let mut results = Vec::with_capacity(handles.len());
-
+        let mut batch = Vec::with_capacity(handles.len());
         for handle in handles {
             let pending = self
                 .pending_children
@@ -673,69 +852,168 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                     syscall: "await_all".to_owned(),
                     detail: format!("unknown spawn handle '{}'", handle.id),
                 })?;
+            batch.push(pending);
+        }
 
-            let child_store_root = self
-                .parent_store_root
-                .join("children")
-                .join(&pending.request.name);
-            let child_timeline = Timeline::root(
-                &pending.request.name,
-                pending.request.capabilities.clone(),
-                pending.child_budget,
-            )?;
+        // Launch all awaited sibling children concurrently on the Tokio runtime.
+        let parent_store_root = self.parent_store_root.clone();
+        let config_base_dir = self.config_base_dir.clone();
+        let config = self.config.clone();
+        let vm_config = self.vm_config;
+        let sandbox_mode = self.sandbox_mode;
+        let llm = Arc::clone(&self.llm);
+        let parent_blobs = self.parent_blobs.clone();
 
-            let child_cfg = RuntimeConfig {
-                store_root: child_store_root,
-                workspace_root: pending.overlay_dir,
-                config_base_dir: self.config_base_dir.clone(),
-                basis_config: self.config.clone(),
-                vm_config: self.vm_config,
-                sandbox_mode: self.sandbox_mode,
-            };
+        let reservations: Vec<BudgetReservation> = batch.iter().map(|p| p.reservation).collect();
+        let batch_len = reservations.len();
 
-            let llm = Arc::clone(&self.llm);
-            let prompt = pending.request.prompt.clone();
-            let max_turns = pending.request.budget.max_turns.clamp(1, 64) as usize;
-            let parent_blobs = self.parent_blobs.clone();
+        let outcomes: Vec<ChildRunOutcome> =
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for (idx, pending) in batch.into_iter().enumerate() {
+                        let child_store_root = parent_store_root
+                            .join("children")
+                            .join(&pending.request.name);
+                        let child_cfg = RuntimeConfig {
+                            store_root: child_store_root,
+                            workspace_root: pending.overlay_dir,
+                            config_base_dir: config_base_dir.clone(),
+                            basis_config: config.clone(),
+                            vm_config,
+                            sandbox_mode,
+                        };
+                        let child_llm = Arc::clone(&llm);
+                        let child_blobs = parent_blobs.clone();
+                        let child_budget = pending.reservation.child_budget();
+                        let child_name = pending.request.name;
+                        let child_caps = pending.request.capabilities;
+                        let prompt = pending.request.prompt;
+                        let max_turns = pending.request.budget.max_turns.clamp(1, 64) as usize;
 
-            let (done_cell, spent) =
-                run_child_loop(child_cfg, child_timeline, llm, prompt, max_turns, &parent_blobs)
-                    .map_err(|e| VmError::HostError {
-                        syscall: "await_all".to_owned(),
-                        detail: e.to_string(),
-                    })?;
+                        join_set.spawn(async move {
+                            let child_timeline =
+                                match Timeline::root(&child_name, child_caps, child_budget) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        return (
+                                            idx,
+                                            ChildRunOutcome {
+                                                result: Err(RuntimeError::Core(e)),
+                                                spent: BudgetSpend::default(),
+                                            },
+                                        );
+                                    }
+                                };
+                            let outcome = run_child_loop_async(
+                                child_cfg,
+                                child_timeline,
+                                child_llm,
+                                prompt,
+                                max_turns,
+                                &child_blobs,
+                            )
+                            .await;
+                            (idx, outcome)
+                        });
+                    }
 
-            self.children_spend.tokens = self.children_spend.tokens.saturating_add(spent.tokens);
-            self.children_spend.usd_cents =
-                self.children_spend.usd_cents.saturating_add(spent.usd_cents);
-            self.children_spend.wall_secs =
-                self.children_spend.wall_secs.saturating_add(spent.wall_secs);
-            self.children_spend.turns = self.children_spend.turns.saturating_add(spent.turns);
+                    let mut ordered: Vec<Option<ChildRunOutcome>> =
+                        (0..batch_len).map(|_| None).collect();
+                    while let Some(joined) = join_set.join_next().await {
+                        if let Ok((idx, outcome)) = joined {
+                            if let Some(slot) = ordered.get_mut(idx) {
+                                *slot = Some(outcome);
+                            }
+                        }
+                    }
 
-            results.push(done_cell);
+                    ordered
+                        .into_iter()
+                        .map(|opt| {
+                            opt.unwrap_or_else(|| ChildRunOutcome {
+                                result: Err(RuntimeError::Config(
+                                    "child task terminated unexpectedly".to_owned(),
+                                )),
+                                spent: BudgetSpend::default(),
+                            })
+                        })
+                        .collect()
+                })
+            });
+
+        // Release every reservation (refunding unspent remainder) and collect Done cells.
+        let mut results = Vec::with_capacity(outcomes.len());
+        let mut first_error: Option<VmError> = None;
+
+        for (reservation, outcome) in reservations.into_iter().zip(outcomes) {
+            match outcome.result {
+                Ok(cell) => {
+                    if let Err(err) = self
+                        .parent_budget
+                        .release_reservation(reservation, outcome.spent)
+                    {
+                        if first_error.is_none() {
+                            first_error = Some(VmError::Core(err));
+                        }
+                    } else {
+                        results.push(cell);
+                    }
+                }
+                Err(err) => {
+                    let _ = self
+                        .parent_budget
+                        .release_reservation(reservation, outcome.spent);
+                    if first_error.is_none() {
+                        first_error = Some(VmError::HostError {
+                            syscall: "await_all".to_owned(),
+                            detail: err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         Ok(results)
     }
 }
 
-fn run_child_loop<L: LlmClient + 'static>(
+struct ChildRunOutcome {
+    result: Result<Cell, RuntimeError>,
+    spent: BudgetSpend,
+}
+
+async fn run_child_loop_async<L: LlmClient + 'static>(
     child_cfg: RuntimeConfig,
     child_timeline: Timeline,
     llm: Arc<L>,
     prompt: Option<String>,
     max_turns: usize,
     parent_blobs: &BlobStore,
-) -> Result<(Cell, BudgetSpend), RuntimeError> {
-    let mut child_rt = BasisRuntime::open(child_cfg, child_timeline, llm)?;
+) -> ChildRunOutcome {
+    let mut child_rt = match BasisRuntime::open(child_cfg, child_timeline, llm) {
+        Ok(rt) => rt,
+        Err(e) => {
+            return ChildRunOutcome {
+                result: Err(e),
+                spent: BudgetSpend::default(),
+            };
+        }
+    };
     if let Some(p) = prompt {
-        child_rt.submit_user_message(&p)?;
+        if let Err(e) = child_rt.submit_user_message(&p) {
+            return ChildRunOutcome {
+                result: Err(e),
+                spent: BudgetSpend::default(),
+            };
+        }
     }
 
-    let outcome = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(child_rt.run_until_pause(max_turns))
-    })?;
-
+    let outcome_res = child_rt.run_until_pause(max_turns).await;
     let spent = BudgetSpend {
         tokens: child_rt.budget().spent_tokens(),
         usd_cents: child_rt.budget().spent_usd_cents(),
@@ -743,16 +1021,90 @@ fn run_child_loop<L: LlmClient + 'static>(
         turns: child_rt.budget().spent_turns(),
     };
 
+    let outcome = match outcome_res {
+        Ok(o) => o,
+        Err(e) => return ChildRunOutcome { result: Err(e), spent },
+    };
+
     match outcome {
         StepOutcome::Done { cell, .. } => {
-            let payload = child_rt.store().read_blob(cell.payload_ref())?;
-            let _ = parent_blobs.put(&payload)?;
-            Ok((*cell, spent))
+            let payload = match child_rt.store().read_blob(cell.payload_ref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    return ChildRunOutcome {
+                        result: Err(RuntimeError::Store(e)),
+                        spent,
+                    };
+                }
+            };
+            if let Err(e) = parent_blobs.put(&payload) {
+                return ChildRunOutcome {
+                    result: Err(RuntimeError::Store(e)),
+                    spent,
+                };
+            }
+            ChildRunOutcome {
+                result: Ok(*cell),
+                spent,
+            }
         }
-        other => Err(RuntimeError::Config(format!(
-            "child timeline ended without done(): {other:?}"
-        ))),
+        other => ChildRunOutcome {
+            result: Err(RuntimeError::Config(format!(
+                "child timeline ended without done(): {other:?}"
+            ))),
+            spent,
+        },
     }
+}
+
+fn format_syscall_trace(syscalls: &[SyscallRecord]) -> String {
+    if syscalls.is_empty() {
+        return "<none>".to_owned();
+    }
+    syscalls
+        .iter()
+        .map(|s| format!("{}({})", s.name, s.detail))
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+fn extract_observed_file_hash(stored_blob: &[u8]) -> Hash {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(stored_blob) {
+        if let Some(hex) = val.get("blake3").and_then(serde_json::Value::as_str) {
+            if let Ok(parsed) = Hash::from_str(hex) {
+                return parsed;
+            }
+        }
+    }
+    Hash::of(stored_blob)
+}
+
+fn build_updated_file_payload(
+    rel_path: &str,
+    stored_blob: &[u8],
+    disk_bytes: &[u8],
+    actual_hash: Hash,
+) -> Result<Vec<u8>, RuntimeError> {
+    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(stored_blob) {
+        if let Some(obj) = val.as_object_mut() {
+            if obj.contains_key("blake3") {
+                obj.insert(
+                    "path".to_owned(),
+                    serde_json::Value::String(rel_path.to_owned()),
+                );
+                obj.insert(
+                    "content".to_owned(),
+                    serde_json::Value::String(String::from_utf8_lossy(disk_bytes).into_owned()),
+                );
+                obj.insert(
+                    "blake3".to_owned(),
+                    serde_json::Value::String(actual_hash.to_hex()),
+                );
+                return Ok(serde_json::to_vec(&val)?);
+            }
+        }
+    }
+    Ok(disk_bytes.to_vec())
 }
 
 /// Convenience helper for building a read-only [`CapabilitySet`] (e.g. `basis chat --readonly`).

@@ -230,4 +230,63 @@ impl Budget {
 
         Ok(Self::new(requested))
     }
+
+    /// Reserves an attenuated child budget slice up front from this parent's remaining
+    /// allowance so parallel child timelines cannot collectively overspend the parent.
+    ///
+    /// Call [`Budget::release_reservation`] when the child completes to refund any
+    /// unspent remainder and account for actual child spend.
+    pub fn reserve(&mut self, requested: BudgetLimits) -> Result<BudgetReservation, CoreError> {
+        let _ = self.sub_budget(requested)?;
+        self.spent_tokens = self.spent_tokens.saturating_add(requested.max_tokens);
+        self.spent_usd_cents = self.spent_usd_cents.saturating_add(requested.max_usd_cents);
+        self.spent_wall_secs = self.spent_wall_secs.saturating_add(requested.max_wall_secs);
+        self.spent_turns = self.spent_turns.saturating_add(requested.max_turns);
+        Ok(BudgetReservation { limits: requested })
+    }
+
+    /// Releases a previously created [`BudgetReservation`], refunding its reserved
+    /// ceiling and recording the child's actual [`BudgetSpend`].
+    pub fn release_reservation(
+        &mut self,
+        reservation: BudgetReservation,
+        actual_spend: BudgetSpend,
+    ) -> Result<(), CoreError> {
+        self.spent_tokens = self
+            .spent_tokens
+            .saturating_sub(reservation.limits.max_tokens);
+        self.spent_usd_cents = self
+            .spent_usd_cents
+            .saturating_sub(reservation.limits.max_usd_cents);
+        self.spent_wall_secs = self
+            .spent_wall_secs
+            .saturating_sub(reservation.limits.max_wall_secs);
+        self.spent_turns = self
+            .spent_turns
+            .saturating_sub(reservation.limits.max_turns);
+        self.record_spend(actual_spend)
+    }
+}
+
+/// Up-front budget reservation carved out for a spawned child timeline.
+///
+/// Consumed via [`Budget::release_reservation`] upon child completion so unspent
+/// allowance is refunded back to the parent budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetReservation {
+    limits: BudgetLimits,
+}
+
+impl BudgetReservation {
+    /// Returns the reserved hard limits for the child timeline.
+    #[must_use]
+    pub const fn limits(&self) -> BudgetLimits {
+        self.limits
+    }
+
+    /// Constructs the child [`Budget`] bounded by this reservation's limits.
+    #[must_use]
+    pub const fn child_budget(&self) -> Budget {
+        Budget::new(self.limits)
+    }
 }

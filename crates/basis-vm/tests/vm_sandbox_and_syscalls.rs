@@ -196,7 +196,11 @@ fn sandbox_strips_os_io_package_and_debug_libraries() {
         assert(io == nil, "io must be nil")
         assert(package == nil, "package must be nil")
         assert(debug == nil, "debug must be nil")
-        assert(require == nil, "require must be nil")
+        assert(type(require) == "function", "restricted skills require must exist")
+        local ok_os = pcall(require, "os")
+        assert(not ok_os, "require('os') must be denied")
+        local ok_trav = pcall(require, "../../etc/passwd")
+        assert(not ok_trav, "require traversal must be denied")
     "#;
     vm.eval_turn(check_nil, &mut store, &mut host).unwrap();
 }

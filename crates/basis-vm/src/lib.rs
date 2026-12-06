@@ -17,8 +17,8 @@ mod vm;
 
 pub use error::VmError;
 pub use host::{
-    ActionHandler, ActionOutput, ActionRequest, HostCallbacks, OracleHandler, OracleOutcome,
-    OracleRequest, SpawnHandle, SpawnHandler, SpawnRequest, UnsupportedSpawnHandler,
+    ActionHandler, ActionOutput, ActionRequest, CapabilitySchema, HostCallbacks, OracleHandler,
+    OracleOutcome, OracleRequest, SpawnHandle, SpawnHandler, SpawnRequest, UnsupportedSpawnHandler,
 };
 pub use sandbox::{VmConfig, DEFAULT_MAX_INTERRUPTS, DEFAULT_MEMORY_LIMIT_BYTES};
 pub use vm::{BasisVm, SyscallRecord, TurnOutcome};

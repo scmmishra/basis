@@ -61,6 +61,9 @@ pub enum StoreError {
 
     #[error("invalid audit snapshot name: '{0}'")]
     InvalidSnapshotName(String),
+
+    #[error("invalid fork epitaph: {0}")]
+    InvalidEpitaph(String),
 }
 
 impl From<redb::Error> for StoreError {

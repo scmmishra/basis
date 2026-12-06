@@ -17,22 +17,29 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
 
 ## Guest Luau Syscall API
 - `Cell` fields: `{ id, key, provenance, value, depends_on, receipt }` (`provenance` is `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
-- `get(id) -> Cell`
-- `put(key, val) -> Cell`
-- `query(filter) -> Cell[]` — filter table fields: `ancestors_of = id`, `descendants_of = id`, `provenance = "Inferred"|"Observed"|"Asserted"|"Verified"|"Stale"`, `stale_frontier = true`, `key_prefix = "claim:"`, `text_contains = "..."`, `pin = { id1, ... }` (e.g. `query({ provenance = "Stale", key_prefix = "claim:" })`)
-- `fork(name)` / `checkout(name)` / `merge(branch [, { targets = { ... } }])`
-- `act(action, args) -> Cell` (`read_file`, `write_file`, `edit_file`, `shell`, or configured actions)
+- `get(id) -> Cell` (tracked read: adds `id` to turn read set)
+- `peek(key_or_id) -> Cell | nil` (untracked reference read: does NOT add to read set)
+- `put(key, val [, { deps = { id1, ... } }]) -> Cell` (explicit `deps` overrides automatic read-set tracking)
+- `query(filter) -> Cell[]` — filter fields: `ancestors_of`, `descendants_of`, `provenance`, `stale_frontier`, `key_prefix`, `text_contains`, `pin`, `ephemeral`, `capabilities` (e.g. `query({ provenance = "Stale", key_prefix = "claim:" })`, `query({ capabilities = "github.*" })`, `query({ pin = { id }, ephemeral = true })`)
+- `fork(name)` / `checkout(name)` / `merge(branch [, { targets = { ... } }])` / `drop_timeline(name, reason)`
+- `act(action, args) -> Cell` (`read_file`, `write_file`, `edit_file`, `shell`, or configured/MCP actions)
 - `verify(oracle, opts) -> { passed, summary, promoted_cell }` (pass `{ target = cell.id }` or `{ promotes = cell.id }` to promote)
 - `spawn(opts) -> Handle` / `await_all(h1, ...) -> Cell...`
+- `require("skills.<name>")` (read-only sandboxed Luau skills inside `.basis/skills/`)
 - `reply(text)` (streams prose to the human user and pauses for input)
 - `done(summary)` (terminates the current timeline loop with final result cell)"#;
 
-/// Tracks active pinned lenses (both key-based auto-resolving pins and explicit `CellId` pins)
-/// along with the turn each pin was added so Overflow Manifests can report cell age.
+/// Default soft per-cell token warning threshold in the Viewport.
+pub const DEFAULT_MAX_PINNED_CELL_TOKENS: usize = 4_000;
+
+/// Tracks active pinned lenses (key-based auto-resolving pins, explicit persistent `CellId`
+/// pins, and 1-turn ephemeral pins) along with the turn each pin was added so the Viewport
+/// can report cell age and expire ephemeral pins automatically.
 #[derive(Debug, Clone, Default)]
 pub struct ViewportState {
     pinned_keys: BTreeMap<String, u64>,
     pinned_ids: BTreeMap<CellId, u64>,
+    ephemeral_ids: BTreeMap<CellId, u64>,
     /// Tracks cell creation/observation order by turn so key-based pins resolve to the latest cell.
     key_latest: BTreeMap<String, CellId>,
 }
@@ -48,14 +55,39 @@ impl ViewportState {
         self.pinned_keys.remove(key).is_some()
     }
 
-    /// Pins a specific [`CellId`] (e.g. from `query({ pin = { id } })`).
+    /// Persistently pins a specific [`CellId`] (promoting it if it was previously ephemeral).
     pub fn pin_id(&mut self, id: CellId, turn: u64) {
+        self.ephemeral_ids.remove(&id);
         self.pinned_ids.entry(id).or_insert(turn);
     }
 
-    /// Unpins a specific [`CellId`].
+    /// Ephemerally pins a [`CellId`] for 1 turn (auto-unpins on the following turn unless
+    /// promoted via [`ViewportState::pin_id`]).
+    pub fn pin_id_ephemeral(&mut self, id: CellId, turn: u64) {
+        if !self.pinned_ids.contains_key(&id) {
+            self.ephemeral_ids.entry(id).or_insert(turn);
+        }
+    }
+
+    /// Unpins a specific [`CellId`] (persistent or ephemeral).
     pub fn unpin_id(&mut self, id: CellId) -> bool {
-        self.pinned_ids.remove(&id).is_some()
+        let a = self.pinned_ids.remove(&id).is_some();
+        let b = self.ephemeral_ids.remove(&id).is_some();
+        a || b
+    }
+
+    /// Auto-unpins any ephemeral lenses older than 1 turn (`current_turn > pinned_turn`).
+    pub fn expire_ephemeral_pins(&mut self, current_turn: u64) -> Vec<CellId> {
+        let mut expired = Vec::new();
+        self.ephemeral_ids.retain(|&cid, pinned_turn| {
+            if current_turn > *pinned_turn {
+                expired.push(cid);
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 
     /// Records the latest observed/created [`CellId`] for a key on the active timeline.
@@ -69,10 +101,40 @@ impl ViewportState {
         &self.pinned_keys
     }
 
-    /// Returns all currently pinned explicit [`CellId`]s.
+    /// Returns all currently persistently pinned explicit [`CellId`]s.
     #[must_use]
     pub const fn pinned_ids(&self) -> &BTreeMap<CellId, u64> {
         &self.pinned_ids
+    }
+
+    /// Returns all currently active ephemeral [`CellId`] pins.
+    #[must_use]
+    pub const fn ephemeral_ids(&self) -> &BTreeMap<CellId, u64> {
+        &self.ephemeral_ids
+    }
+
+    /// Resolves all currently pinned cells (persistent keys, persistent IDs, and ephemeral IDs)
+    /// against `store`.
+    pub fn resolved_pinned_cells(&self, store: &BasisStore) -> Result<Vec<Cell>, RuntimeError> {
+        let mut seen = BTreeSet::new();
+        let mut cells = Vec::new();
+
+        for key in self.pinned_keys.keys() {
+            if let Some(cell) = resolve_latest_cell_for_key(store, self, key)? {
+                if seen.insert(cell.id()) {
+                    cells.push(cell);
+                }
+            }
+        }
+        for &cid in self.pinned_ids.keys().chain(self.ephemeral_ids.keys()) {
+            if seen.insert(cid) {
+                if let Some(cell) = store.peek(cid) {
+                    cells.push(cell.clone());
+                }
+            }
+        }
+
+        Ok(cells)
     }
 }
 
@@ -109,7 +171,9 @@ struct ResolvedLens {
     cell: Cell,
     payload_text: String,
     estimated_tokens: usize,
+    pinned_turn: u64,
     age_turns: u64,
+    ephemeral: bool,
 }
 
 /// Estimates token count using `bytes / 4` as specified in Phase 4.
@@ -120,14 +184,34 @@ pub const fn estimate_tokens(bytes: usize) -> usize {
 
 /// Renders the active timeline into a 3-section prompt-cache-optimized [`RenderedViewport`].
 ///
-/// If total pinned-lens tokens (`bytes / 4`) exceed `viewport_token_budget`, renders
-/// an explicit **Overflow Manifest** (key, CellId, provenance, estimated tokens, age)
-/// without silently truncating or summarizing any cell.
+/// Uses [`DEFAULT_MAX_PINNED_CELL_TOKENS`] for per-cell soft size warnings.
 pub fn render_viewport(
     store: &BasisStore,
     state: &ViewportState,
     dynamic: &DynamicTurnInput<'_>,
     viewport_token_budget: usize,
+) -> Result<RenderedViewport, RuntimeError> {
+    render_viewport_with_cell_threshold(
+        store,
+        state,
+        dynamic,
+        viewport_token_budget,
+        DEFAULT_MAX_PINNED_CELL_TOKENS,
+    )
+}
+
+/// Renders the active timeline into a 3-section prompt-cache-optimized [`RenderedViewport`]
+/// with a configurable soft per-cell token warning threshold.
+///
+/// If total pinned-lens tokens (`bytes / 4`) exceed `viewport_token_budget`, renders
+/// an explicit **Overflow Manifest** (key, CellId, provenance, estimated tokens, age)
+/// without silently truncating or summarizing any cell.
+pub fn render_viewport_with_cell_threshold(
+    store: &BasisStore,
+    state: &ViewportState,
+    dynamic: &DynamicTurnInput<'_>,
+    viewport_token_budget: usize,
+    max_pinned_cell_tokens: usize,
 ) -> Result<RenderedViewport, RuntimeError> {
     let resolved = resolve_pinned_lenses(store, state, dynamic.turn_number)?;
     let total_pinned_tokens: usize = resolved.iter().map(|r| r.estimated_tokens).sum();
@@ -141,7 +225,7 @@ pub fn render_viewport(
         (format_pinned_lenses(&resolved), false)
     };
 
-    let dynamic_state = format_dynamic_state(store, dynamic)?;
+    let dynamic_state = format_dynamic_state(store, dynamic, &resolved, max_pinned_cell_tokens)?;
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"basis.viewport.v1");
@@ -184,13 +268,15 @@ fn resolve_pinned_lenses(
                     cell,
                     payload_text,
                     estimated_tokens: estimate_tokens(rendered_bytes),
+                    pinned_turn,
                     age_turns: current_turn.saturating_sub(pinned_turn),
+                    ephemeral: false,
                 });
             }
         }
     }
 
-    // 2. Explicit CellId pins.
+    // 2. Explicit persistent CellId pins.
     for (&cid, &pinned_turn) in &state.pinned_ids {
         if seen_ids.contains(&cid) {
             continue;
@@ -207,7 +293,33 @@ fn resolve_pinned_lenses(
                 cell,
                 payload_text,
                 estimated_tokens: estimate_tokens(rendered_bytes),
+                pinned_turn,
                 age_turns: current_turn.saturating_sub(pinned_turn),
+                ephemeral: false,
+            });
+        }
+    }
+
+    // 3. Ephemeral 1-turn CellId pins.
+    for (&cid, &pinned_turn) in &state.ephemeral_ids {
+        if seen_ids.contains(&cid) {
+            continue;
+        }
+        if let Some(cell) = store.peek(cid).cloned() {
+            seen_ids.insert(cid);
+            let payload = store.read_blob(cell.payload_ref())?;
+            let payload_text = String::from_utf8_lossy(&payload).into_owned();
+            let display_key = cell.key().unwrap_or("<anonymous>").to_owned();
+            let rendered_bytes = payload_text.len() + display_key.len() + 64;
+            entries.push(ResolvedLens {
+                sort_key: display_key.clone(),
+                display_key,
+                cell,
+                payload_text,
+                estimated_tokens: estimate_tokens(rendered_bytes),
+                pinned_turn,
+                age_turns: current_turn.saturating_sub(pinned_turn),
+                ephemeral: true,
             });
         }
     }
@@ -266,13 +378,19 @@ fn format_pinned_lenses(entries: &[ResolvedLens]) -> String {
         return out;
     }
 
+    // Keep cached headers immutable (`pinned_turn=N` instead of shifting `age=N`) so
+    // Anthropic prompt caching hits `cache_read_input_tokens` across turns. Live turn age
+    // and soft size warnings are emitted in the uncached Dynamic Turn State section.
     for entry in entries {
+        let ephem_tag = if entry.ephemeral { " | ephemeral" } else { "" };
         let _ = writeln!(
             out,
-            "\n[{} | {} | key={}]\n{}",
+            "\n[{} | {} | key={} | pinned_turn={}{}]\n{}",
             entry.cell.id(),
             entry.cell.provenance(),
             entry.display_key,
+            entry.pinned_turn,
+            ephem_tag,
             entry.payload_text,
         );
     }
@@ -311,6 +429,8 @@ fn format_overflow_manifest(
 fn format_dynamic_state(
     store: &BasisStore,
     dynamic: &DynamicTurnInput<'_>,
+    pinned_lenses: &[ResolvedLens],
+    max_pinned_cell_tokens: usize,
 ) -> Result<String, RuntimeError> {
     let mut out = String::from("## Dynamic Turn State\n");
     let tl = store.active_timeline();
@@ -327,6 +447,29 @@ fn format_dynamic_state(
         "Remaining Budget: tokens={} usd_cents={} wall_secs={} turns={}",
         rem.max_tokens, rem.max_usd_cents, rem.max_wall_secs, rem.max_turns
     );
+
+    if !pinned_lenses.is_empty() {
+        out.push_str("\n### Pinned Lens Hygiene\n");
+        for entry in pinned_lenses {
+            let tag = if entry.ephemeral { " (ephemeral: auto-unpins next turn)" } else { "" };
+            let _ = writeln!(
+                out,
+                "- {} [{}]: age={}t, ~{} tokens{}",
+                entry.display_key,
+                entry.cell.provenance(),
+                entry.age_turns,
+                entry.estimated_tokens,
+                tag
+            );
+            if max_pinned_cell_tokens > 0 && entry.estimated_tokens > max_pinned_cell_tokens {
+                let _ = writeln!(
+                    out,
+                    "  WARNING: pinned cell '{}' (~{} tokens) exceeds soft size threshold ({} tokens); consider unpinning.",
+                    entry.display_key, entry.estimated_tokens, max_pinned_cell_tokens
+                );
+            }
+        }
+    }
 
     if !dynamic.latest_asserted.is_empty() {
         out.push_str("\n### Human Asserted Input\n");

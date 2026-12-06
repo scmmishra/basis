@@ -72,6 +72,12 @@ pub enum HostError {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("MCP driver error: {0}")]
+    McpError(String),
+
+    #[error("patch merge error: {0}")]
+    PatchMergeError(String),
 }
 
 impl HostError {

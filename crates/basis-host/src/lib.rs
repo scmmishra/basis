@@ -10,13 +10,19 @@
 mod actions;
 mod config;
 mod error;
+mod mcp;
 mod oracle;
 mod overlay;
 mod process;
 
 pub use actions::{apply_file_mutations, FileMutation, HostActionDriver};
-pub use config::{ActionConfig, ApprovalPolicy, BasisConfig, LlmConfig, OracleConfig};
+pub use config::{
+    ActionConfig, ApprovalPolicy, BasisConfig, LlmConfig, McpServerConfig, OracleConfig,
+};
 pub use error::HostError;
+pub use mcp::{McpClient, McpManager, McpToolInfo};
 pub use oracle::{HostOracleRunner, OracleRunResult};
-pub use overlay::{CloneStrategy, OverlayManager, ResolvedPath};
+pub use overlay::{
+    CloneStrategy, FileFingerprint, OverlayManager, OverlaySnapshot, PatchMergeReport, ResolvedPath,
+};
 pub use process::ShellSandboxMode;

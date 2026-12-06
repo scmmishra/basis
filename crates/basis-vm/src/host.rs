@@ -17,6 +17,15 @@ pub struct ActionOutput {
     pub payload: Vec<u8>,
 }
 
+/// Compact capability descriptor returned on demand by `query({ capabilities = "prefix.*" })`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitySchema {
+    pub name: String,
+    pub description: String,
+    pub args_schema: serde_json::Value,
+    pub approval: String,
+}
+
 /// Host-side handler for capability-gated `act(action, args)` side effects.
 pub trait ActionHandler {
     fn execute(
@@ -24,6 +33,16 @@ pub trait ActionHandler {
         request: &ActionRequest,
         capabilities: &CapabilitySet,
     ) -> Result<ActionOutput, VmError>;
+
+    /// Discovers permitted `act()` capabilities and compact argument schemas matching
+    /// `pattern` (e.g. `"github.*"` or `"*"`).
+    fn list_capabilities(
+        &self,
+        _pattern: &str,
+        _capabilities: &CapabilitySet,
+    ) -> Vec<CapabilitySchema> {
+        Vec::new()
+    }
 }
 
 /// Request passed from the `verify(oracle, opts)` syscall to the host [`OracleHandler`].

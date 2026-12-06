@@ -18,6 +18,6 @@ pub use runtime::{
     StepOutcome,
 };
 pub use viewport::{
-    estimate_tokens, render_viewport, DynamicTurnInput, RenderedViewport, ViewportState,
-    STATIC_SYSTEM_PROMPT,
+    estimate_tokens, render_viewport, render_viewport_with_cell_threshold, DynamicTurnInput,
+    RenderedViewport, ViewportState, DEFAULT_MAX_PINNED_CELL_TOKENS, STATIC_SYSTEM_PROMPT,
 };

@@ -225,6 +225,30 @@ impl BasisStore {
         self.active.graph.get(id)
     }
 
+    /// Reads the latest cell matching logical `key` on the active timeline WITHOUT adding
+    /// it to the turn-scoped read set (useful for untracked reference reads).
+    #[must_use]
+    pub fn peek_by_key(&self, key: &str) -> Option<&Cell> {
+        let mut best: Option<&Cell> = None;
+        for cell in self.active.graph.cells().values() {
+            if cell.key() != Some(key) {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some(prev) => {
+                    provenance_rank(cell.provenance()) > provenance_rank(prev.provenance())
+                        || (provenance_rank(cell.provenance()) == provenance_rank(prev.provenance())
+                            && cell.id() > prev.id())
+                }
+            };
+            if replace {
+                best = Some(cell);
+            }
+        }
+        best
+    }
+
     /// Reads raw payload bytes from the content-addressed blob store.
     pub fn read_blob(&self, hash: BlobHash) -> Result<Vec<u8>, StoreError> {
         self.blobs.get(hash)
@@ -236,6 +260,17 @@ impl BasisStore {
     pub fn put(&mut self, key: Option<String>, payload: &[u8]) -> Result<Cell, StoreError> {
         let deps: Vec<CellId> = self.read_set.iter().copied().collect();
         self.put_cell(key, payload, Provenance::Inferred, deps)
+    }
+
+    /// Writes an `Inferred` cell with an explicit dependency list, overriding the
+    /// automatic turn-scoped read set for fine-grained staleness cascade control.
+    pub fn put_with_deps(
+        &mut self,
+        key: Option<String>,
+        payload: &[u8],
+        depends_on: Vec<CellId>,
+    ) -> Result<Cell, StoreError> {
+        self.put_cell(key, payload, Provenance::Inferred, depends_on)
     }
 
     /// Writes an `Observed` cell (returned from an external read/action).
@@ -472,6 +507,30 @@ impl BasisStore {
         Ok(())
     }
 
+    /// Drops an abandoned fork timeline and persists a negative-knowledge epitaph cell
+    /// (`dead_end:<name>`) on the currently active timeline to prevent stateless amnesia loops.
+    pub fn drop_timeline_with_epitaph(
+        &mut self,
+        name: &str,
+        reason: &str,
+    ) -> Result<Cell, StoreError> {
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::InvalidEpitaph(
+                "dropping a fork requires a non-empty 1-line epitaph reason".to_owned(),
+            ));
+        }
+        let single_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+        self.drop_timeline(name)?;
+        let epitaph_key = format!("dead_end:{name}");
+        self.put_cell(
+            Some(epitaph_key),
+            single_line.as_bytes(),
+            Provenance::Inferred,
+            Vec::new(),
+        )
+    }
+
     /// Merges child `branch` into the currently active parent timeline.
     pub fn merge(&mut self, branch: &str) -> Result<MergeReport, StoreError> {
         self.merge_impl(branch, None)
@@ -622,4 +681,14 @@ fn load_active_state(db: &MetadataDb, timeline_name: &str) -> Result<ActiveState
         base_snapshot: record.base_snapshot,
         graph: CellGraph::from_loaded(record.snapshot, cells),
     })
+}
+
+const fn provenance_rank(p: Provenance) -> u8 {
+    match p {
+        Provenance::Stale => 0,
+        Provenance::Inferred => 1,
+        Provenance::Observed => 2,
+        Provenance::Asserted => 3,
+        Provenance::Verified => 4,
+    }
 }

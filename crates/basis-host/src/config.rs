@@ -13,6 +13,8 @@ const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_LLM_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
 const DEFAULT_VIEWPORT_TOKEN_BUDGET: usize = 32_000;
+const DEFAULT_MAX_PINNED_CELL_TOKENS: usize = 4_000;
+const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
 
 fn default_llm_model() -> String {
     DEFAULT_LLM_MODEL.to_owned()
@@ -26,6 +28,14 @@ const fn default_viewport_token_budget() -> usize {
     DEFAULT_VIEWPORT_TOKEN_BUDGET
 }
 
+const fn default_max_pinned_cell_tokens() -> usize {
+    DEFAULT_MAX_PINNED_CELL_TOKENS
+}
+
+const fn default_mcp_timeout_secs() -> u64 {
+    DEFAULT_MCP_TIMEOUT_SECS
+}
+
 /// Optional `[llm]` section in `basis.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -35,6 +45,9 @@ pub struct LlmConfig {
     pub max_tokens: u32,
     #[serde(default = "default_viewport_token_budget")]
     pub viewport_token_budget: usize,
+    /// Soft per-cell token warning threshold in the Viewport.
+    #[serde(default = "default_max_pinned_cell_tokens")]
+    pub max_pinned_cell_tokens: usize,
 }
 
 impl Default for LlmConfig {
@@ -43,6 +56,7 @@ impl Default for LlmConfig {
             model: default_llm_model(),
             max_tokens: default_llm_max_tokens(),
             viewport_token_budget: default_viewport_token_budget(),
+            max_pinned_cell_tokens: default_max_pinned_cell_tokens(),
         }
     }
 }
@@ -64,12 +78,31 @@ const fn default_oracle_timeout_secs() -> u64 {
     DEFAULT_ORACLE_TIMEOUT_SECS
 }
 
-/// Configuration for a scoped or overridden action under `[actions.<name>]`.
+/// Configuration for a stdio JSON-RPC 2.0 MCP server under `[mcp_servers.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// Subprocess argv used to launch the MCP server over stdio.
+    pub command: Vec<String>,
+    /// Host-only environment variables injected into the MCP subprocess (supports `${VAR}`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Hard per-request JSON-RPC timeout in seconds.
+    #[serde(default = "default_mcp_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+/// Configuration for a scoped, MCP-backed, or overridden action under `[actions.<name>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionConfig {
     /// Optional command template for scoped custom actions (e.g. `["git", "commit", "-m", "{message}"]`).
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    /// Optional driver URI (e.g. `"mcp://<server>/<tool>"`) routing `act()` to an MCP host driver.
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// Optional compact description surfaced during `query({ capabilities = ... })` discovery.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Approval gate policy (`auto`, `human`, or `deny`).
     #[serde(default = "default_action_approval")]
     pub approval: ApprovalPolicy,
@@ -83,6 +116,18 @@ impl ActionConfig {
     #[must_use]
     pub fn effective_timeout_secs(&self) -> u64 {
         self.timeout_secs.unwrap_or(DEFAULT_ACTION_TIMEOUT_SECS)
+    }
+
+    /// Parses `driver = "mcp://<server>/<tool>"` into `(server, tool)`.
+    #[must_use]
+    pub fn parse_mcp_driver(&self) -> Option<(&str, &str)> {
+        let raw = self.driver.as_deref()?;
+        let rest = raw.strip_prefix("mcp://")?;
+        let (server, tool) = rest.split_once('/')?;
+        if server.trim().is_empty() || tool.trim().is_empty() || tool.contains('/') {
+            return None;
+        }
+        Some((server, tool))
     }
 }
 
@@ -152,6 +197,8 @@ pub struct BasisConfig {
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    #[serde(default)]
     pub actions: BTreeMap<String, ActionConfig>,
     #[serde(default)]
     pub oracles: BTreeMap<String, OracleConfig>,
@@ -171,8 +218,26 @@ impl BasisConfig {
         Ok(cfg)
     }
 
-    /// Validates structural invariants across configured actions and oracles.
+    /// Validates structural invariants across configured MCP servers, actions, and oracles.
     pub fn validate(&self) -> Result<(), HostError> {
+        for (name, server) in &self.mcp_servers {
+            if name.trim().is_empty() {
+                return Err(HostError::ConfigInvalid(
+                    "mcp_servers name must not be empty".to_owned(),
+                ));
+            }
+            if server.command.is_empty() {
+                return Err(HostError::ConfigInvalid(format!(
+                    "mcp_servers.{name} command must not be empty"
+                )));
+            }
+            if server.timeout_secs == 0 {
+                return Err(HostError::ConfigInvalid(format!(
+                    "mcp_servers.{name} timeout_secs must be > 0"
+                )));
+            }
+        }
+
         for (name, action) in &self.actions {
             if name.trim().is_empty() {
                 return Err(HostError::ConfigInvalid(
@@ -183,6 +248,18 @@ impl BasisConfig {
                 if cmd.is_empty() {
                     return Err(HostError::ConfigInvalid(format!(
                         "action '{name}' has an empty command list"
+                    )));
+                }
+            }
+            if let Some(driver) = &action.driver {
+                let Some((server, _tool)) = action.parse_mcp_driver() else {
+                    return Err(HostError::ConfigInvalid(format!(
+                        "action '{name}' has invalid driver '{driver}' (expected 'mcp://<server>/<tool>')"
+                    )));
+                };
+                if !self.mcp_servers.contains_key(server) {
+                    return Err(HostError::ConfigInvalid(format!(
+                        "action '{name}' references unknown MCP server '{server}'"
                     )));
                 }
             }

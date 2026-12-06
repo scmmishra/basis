@@ -1,8 +1,36 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
 
 use crate::HostError;
+
+static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Fast `stat` fingerprint (`mtime` + `size`) for detecting out-of-band disk edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub size: u64,
+}
+
+/// Pre-turn workspace snapshot used to roll back partial filesystem writes on unhandled Luau errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlaySnapshot {
+    pub timeline: String,
+    pub backup_dir: PathBuf,
+}
+
+/// Result of applying a `.git`-safe unified patch from a child overlay onto a target overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchMergeReport {
+    pub patch_bytes: usize,
+    pub applied: bool,
+}
 
 #[cfg(target_os = "macos")]
 extern "C" {
@@ -256,6 +284,169 @@ impl OverlayManager {
         Ok(ResolvedPath {
             absolute: final_abs,
             relative_posix,
+        })
+    }
+
+    /// Returns a fast `stat` fingerprint (`mtime` + `size`) for `rel_path` inside `timeline`,
+    /// or `Ok(None)` if the file does not currently exist on disk.
+    pub fn stat_file(
+        &self,
+        timeline: &str,
+        rel_path: &str,
+    ) -> Result<Option<FileFingerprint>, HostError> {
+        let resolved = self.resolve_path(timeline, rel_path)?;
+        let meta = match fs::metadata(&resolved.absolute) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let modified = meta.modified()?;
+        let (mtime_secs, mtime_nanos) = match modified.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs(), d.subsec_nanos()),
+            Err(_) => (0, 0),
+        };
+        Ok(Some(FileFingerprint {
+            mtime_secs,
+            mtime_nanos,
+            size: meta.len(),
+        }))
+    }
+
+    /// Reads raw bytes for `rel_path` inside `timeline`, or `Ok(None)` if missing.
+    pub fn read_file_bytes(
+        &self,
+        timeline: &str,
+        rel_path: &str,
+    ) -> Result<Option<Vec<u8>>, HostError> {
+        let resolved = self.resolve_path(timeline, rel_path)?;
+        match fs::read(&resolved.absolute) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Snapshots `timeline`'s workspace overlay into a CoW/copy backup directory before
+    /// executing a Luau turn so partial writes can be rolled back on unhandled errors.
+    pub fn snapshot_overlay(&self, timeline: &str) -> Result<OverlaySnapshot, HostError> {
+        let overlay_dir = self.overlay_dir(timeline)?.to_path_buf();
+        let snapshots_root = self.overlays_root.join(".snapshots");
+        fs::create_dir_all(&snapshots_root)?;
+
+        let seq = SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let backup_dir = snapshots_root.join(format!("{timeline}-{}-{seq}", std::process::id()));
+        if backup_dir.exists() {
+            fs::remove_dir_all(&backup_dir)?;
+        }
+
+        copy_dir_recursive(&overlay_dir, &backup_dir, Some(&self.overlays_root))?;
+        Ok(OverlaySnapshot {
+            timeline: timeline.to_owned(),
+            backup_dir,
+        })
+    }
+
+    /// Rolls back `snapshot.timeline`'s workspace overlay to its exact pre-turn state
+    /// (preserving `.basis/` metadata) and removes the temporary snapshot directory.
+    pub fn rollback_overlay(&self, snapshot: OverlaySnapshot) -> Result<(), HostError> {
+        let overlay_dir = self.overlay_dir(&snapshot.timeline)?.to_path_buf();
+        if !snapshot.backup_dir.exists() {
+            return Err(HostError::OverlayNotFound(format!(
+                "snapshot backup missing for '{}'",
+                snapshot.timeline
+            )));
+        }
+
+        // Clear current overlay entries (except `.basis` and `overlays_root`).
+        for entry in fs::read_dir(&overlay_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_name() == ".basis" || path == self.overlays_root {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+
+        // Restore pre-turn snapshot contents cleanly.
+        copy_dir_recursive(&snapshot.backup_dir, &overlay_dir, Some(&self.overlays_root))?;
+        let _ = fs::remove_dir_all(&snapshot.backup_dir);
+        Ok(())
+    }
+
+    /// Discards a temporary [`OverlaySnapshot`] after a turn succeeds.
+    pub fn discard_snapshot(&self, snapshot: OverlaySnapshot) {
+        if snapshot.backup_dir.starts_with(&self.overlays_root) && snapshot.backup_dir.exists() {
+            let _ = fs::remove_dir_all(&snapshot.backup_dir);
+        }
+    }
+
+    /// Merges file edits from a child overlay into `target` via a `.git`-safe patch
+    /// (`git diff` + `git apply`), avoiding `.git` split-brain across overlays.
+    pub fn merge_overlay_patch(
+        &self,
+        child: &str,
+        target: &str,
+    ) -> Result<PatchMergeReport, HostError> {
+        let child_dir = self.overlay_dir(child)?;
+        let target_dir = self.overlay_dir(target)?;
+
+        let diff_out = Command::new("git")
+            .arg("-C")
+            .arg(child_dir)
+            .args(["diff", "--binary", "HEAD", "--", ".", ":(exclude).basis"])
+            .output()
+            .map_err(|e| HostError::PatchMergeError(format!("failed to run git diff: {e}")))?;
+
+        if !diff_out.status.success() {
+            return Err(HostError::PatchMergeError(format!(
+                "git diff failed in child overlay '{child}': {}",
+                String::from_utf8_lossy(&diff_out.stderr).trim()
+            )));
+        }
+
+        let patch = diff_out.stdout;
+        if patch.is_empty() {
+            return Ok(PatchMergeReport {
+                patch_bytes: 0,
+                applied: false,
+            });
+        }
+
+        let mut apply_child = Command::new("git")
+            .arg("-C")
+            .arg(target_dir)
+            .args(["apply", "--whitespace=nowarn", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| HostError::PatchMergeError(format!("failed to spawn git apply: {e}")))?;
+
+        if let Some(mut stdin) = apply_child.stdin.take() {
+            stdin.write_all(&patch).map_err(|e| {
+                HostError::PatchMergeError(format!("failed to pipe patch to git apply: {e}"))
+            })?;
+        }
+
+        let apply_out = apply_child
+            .wait_with_output()
+            .map_err(|e| HostError::PatchMergeError(format!("git apply wait failed: {e}")))?;
+
+        if !apply_out.status.success() {
+            return Err(HostError::PatchMergeError(format!(
+                "git apply failed on target overlay '{target}': {}",
+                String::from_utf8_lossy(&apply_out.stderr).trim()
+            )));
+        }
+
+        Ok(PatchMergeReport {
+            patch_bytes: patch.len(),
+            applied: true,
         })
     }
 }

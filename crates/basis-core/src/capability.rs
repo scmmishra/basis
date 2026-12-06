@@ -177,6 +177,52 @@ impl CapabilitySet {
                 .unwrap_or(false)
         })
     }
+
+    /// Strips mutating `git` action verbs (such as `git_commit`, `git_reset`,
+    /// `git_checkout`, `git_push`, `git_rebase`, `git_merge`, `git_clean`) from this
+    /// capability set to prevent `.git` split-brain across attenuated subagents.
+    pub fn strip_mutating_git(&mut self) {
+        self.act_verbs.retain(|verb| !is_mutating_git_verb(verb));
+    }
+
+    /// Returns a cloned [`CapabilitySet`] with mutating `git` verbs stripped.
+    #[must_use]
+    pub fn without_mutating_git(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.strip_mutating_git();
+        cloned
+    }
+}
+
+/// Returns `true` if `verb` names a mutating git action or wildcard that covers one.
+#[must_use]
+pub fn is_mutating_git_verb(verb: &str) -> bool {
+    let lower = verb.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "git_commit"
+            | "git.commit"
+            | "git_reset"
+            | "git.reset"
+            | "git_checkout"
+            | "git.checkout"
+            | "git_push"
+            | "git.push"
+            | "git_rebase"
+            | "git.rebase"
+            | "git_merge"
+            | "git.merge"
+            | "git_clean"
+            | "git.clean"
+            | "git_switch"
+            | "git.switch"
+            | "git_revert"
+            | "git.revert"
+            | "git_cherry_pick"
+            | "git.cherry_pick"
+            | "git.*"
+            | "git_*"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

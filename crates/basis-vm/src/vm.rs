@@ -22,8 +22,10 @@ pub struct SyscallRecord {
 pub struct TurnOutcome {
     /// Ordered trace of kernel syscalls executed during the turn.
     pub syscalls: Vec<SyscallRecord>,
-    /// Cell IDs pinned to the Viewport lenses via `query({ pin = ... })`.
+    /// Cell IDs persistently pinned to the Viewport lenses via `query({ pin = ... })`.
     pub pinned_lenses: Vec<CellId>,
+    /// Cell IDs pinned ephemerally (auto-unpin after 1 turn unless promoted).
+    pub ephemeral_pins: Vec<CellId>,
     /// Conversational prose emitted via `reply(text)`.
     pub replies: Vec<String>,
     /// Final result cell if the script called `done(summary)` to terminate the loop.
@@ -62,9 +64,21 @@ impl BasisVm {
         store: &mut BasisStore,
         host: &mut HostCallbacks<'_>,
     ) -> Result<TurnOutcome, VmError> {
+        self.eval_turn_with_trace(script, store, host)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Evaluates one guest Luau script turn, returning the ordered syscall trace
+    /// executed prior to failure on any error (enabling partial-turn error diagnostics).
+    pub fn eval_turn_with_trace(
+        &self,
+        script: &str,
+        store: &mut BasisStore,
+        host: &mut HostCallbacks<'_>,
+    ) -> Result<TurnOutcome, (VmError, Vec<SyscallRecord>)> {
         store.reset_read_set();
 
-        let lua = create_stripped_luau()?;
+        let lua = create_stripped_luau().map_err(|e| (e, Vec::new()))?;
         let ctx = RefCell::new(TurnContext::new(store, host));
 
         let mut tripped_flag = None;
@@ -87,9 +101,12 @@ impl BasisVm {
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
         {
-            return Err(VmError::InstructionLimitExceeded {
-                limit: self.config.max_interrupts,
-            });
+            return Err((
+                VmError::InstructionLimitExceeded {
+                    limit: self.config.max_interrupts,
+                },
+                turn_ctx.syscalls,
+            ));
         }
 
         match exec_result {
@@ -98,18 +115,23 @@ impl BasisVm {
                 if is_done_signal(&err) {
                     return Ok(turn_ctx.into_outcome());
                 }
+                let syscalls = turn_ctx.syscalls;
                 if is_memory_error(&err) {
-                    return Err(VmError::MemoryLimitExceeded {
-                        limit_bytes: self.config.memory_limit_bytes,
-                    });
+                    return Err((
+                        VmError::MemoryLimitExceeded {
+                            limit_bytes: self.config.memory_limit_bytes,
+                        },
+                        syscalls,
+                    ));
                 }
                 if let Some(vm_err) = extract_vm_error(&err) {
-                    return Err(vm_err);
+                    return Err((vm_err, syscalls));
                 }
-                match err {
-                    mlua::Error::SyntaxError { message, .. } => Err(VmError::SyntaxError(message)),
-                    other => Err(VmError::RuntimeError(other.to_string())),
-                }
+                let vm_err = match err {
+                    mlua::Error::SyntaxError { message, .. } => VmError::SyntaxError(message),
+                    other => VmError::RuntimeError(other.to_string()),
+                };
+                Err((vm_err, syscalls))
             }
         }
     }

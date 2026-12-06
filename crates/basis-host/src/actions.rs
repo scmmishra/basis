@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use basis_core::{CapabilityKind, CapabilitySet, CellId, Hash, Provenance};
 use basis_store::{BasisStore, QueryFilter};
-use basis_vm::{ActionHandler, ActionOutput, ActionRequest, VmError};
+use basis_vm::{ActionHandler, ActionOutput, ActionRequest, CapabilitySchema, VmError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::config::{ApprovalPolicy, BasisConfig};
+use crate::mcp::McpManager;
 use crate::overlay::OverlayManager;
 use crate::process::{run_command_bounded, substitute_argv_template, ShellSandboxMode};
 use crate::HostError;
@@ -42,6 +43,7 @@ pub struct HostActionDriver {
     overlays: Arc<Mutex<OverlayManager>>,
     active_timeline: Arc<Mutex<String>>,
     sandbox_mode: ShellSandboxMode,
+    mcp: Arc<Mutex<McpManager>>,
     mutations: Vec<FileMutation>,
     pre_approved_actions: BTreeSet<String>,
 }
@@ -55,11 +57,26 @@ impl HostActionDriver {
         active_timeline: Arc<Mutex<String>>,
         sandbox_mode: ShellSandboxMode,
     ) -> Self {
+        let mcp = Arc::new(Mutex::new(McpManager::new(config.mcp_servers.clone())));
+        Self::with_mcp(config, overlays, active_timeline, sandbox_mode, mcp)
+    }
+
+    /// Creates a [`HostActionDriver`] reusing a shared [`McpManager`] across turns so
+    /// stdio MCP server subprocesses and discovered tool schemas stay warm.
+    #[must_use]
+    pub fn with_mcp(
+        config: BasisConfig,
+        overlays: Arc<Mutex<OverlayManager>>,
+        active_timeline: Arc<Mutex<String>>,
+        sandbox_mode: ShellSandboxMode,
+        mcp: Arc<Mutex<McpManager>>,
+    ) -> Self {
         Self {
             config,
             overlays,
             active_timeline,
             sandbox_mode,
+            mcp,
             mutations: Vec::new(),
             pre_approved_actions: BTreeSet::new(),
         }
@@ -117,12 +134,12 @@ impl HostActionDriver {
             }
         }
 
-        // 3. Dispatch built-ins or configured scoped command actions.
+        // 3. Dispatch built-ins or configured scoped/MCP actions.
         match request.action.as_str() {
             "read_file" => self.exec_read_file(&request.args, capabilities),
             "write_file" => self.exec_write_file(&request.args, capabilities),
             "edit_file" => self.exec_edit_file(&request.args, capabilities),
-            "shell" => self.exec_shell(&request.args),
+            "shell" => self.exec_shell(&request.args, capabilities),
             other => self.exec_scoped_action(other, &request.args),
         }
     }
@@ -321,7 +338,11 @@ impl HostActionDriver {
         })
     }
 
-    fn exec_shell(&self, args: &serde_json::Value) -> Result<ActionOutput, HostError> {
+    fn exec_shell(
+        &self,
+        args: &serde_json::Value,
+        capabilities: &CapabilitySet,
+    ) -> Result<ActionOutput, HostError> {
         let command_str = match args.get("command").or_else(|| args.get("cmd")) {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.as_str(),
             _ => {
@@ -330,6 +351,19 @@ impl HostActionDriver {
                 ));
             }
         };
+
+        let timeline = self.current_timeline()?;
+        if timeline != "main" {
+            if let Some(subcmd) = detect_mutating_git_subcommand(command_str) {
+                let verb = format!("git_{subcmd}");
+                if !capabilities.allows_act_verb(&verb) {
+                    return Err(HostError::CapabilityDenied {
+                        kind: CapabilityKind::ActVerb,
+                        target: verb,
+                    });
+                }
+            }
+        }
 
         let timeout_secs = match args.get("timeout_secs") {
             None | Some(serde_json::Value::Null) => self
@@ -346,7 +380,6 @@ impl HostActionDriver {
                 })?,
         };
 
-        let timeline = self.current_timeline()?;
         let overlay_dir = {
             let overlays = self.overlays.lock().map_err(|_| {
                 HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
@@ -388,9 +421,24 @@ impl HostActionDriver {
             .ok_or_else(|| HostError::ActionDenied {
                 action: action_name.to_owned(),
             })?;
+
+        if let Some((server, tool)) = cfg.parse_mcp_driver() {
+            let result = {
+                let mut mgr = self.mcp.lock().map_err(|_| {
+                    HostError::McpError("MCP manager mutex poisoned".to_owned())
+                })?;
+                mgr.call_tool(server, tool, args.clone())?
+            };
+            let payload = serde_json::to_vec(&result)?;
+            return Ok(ActionOutput {
+                key: Some(format!("mcp:{action_name}")),
+                payload,
+            });
+        }
+
         let template = cfg.command.as_ref().ok_or_else(|| {
             HostError::ConfigInvalid(format!(
-                "action '{action_name}' has no command template configured"
+                "action '{action_name}' has neither a command template nor an MCP driver configured"
             ))
         })?;
         let rendered = substitute_argv_template(template, args)?;
@@ -440,6 +488,169 @@ impl ActionHandler for HostActionDriver {
         self.execute_host(request, capabilities)
             .map_err(|err| err.into_vm_error("act"))
     }
+
+    fn list_capabilities(
+        &self,
+        pattern: &str,
+        capabilities: &CapabilitySet,
+    ) -> Vec<CapabilitySchema> {
+        let mut results = Vec::new();
+        let mut seen = BTreeSet::new();
+
+        let builtins: [(&str, &str, serde_json::Value); 4] = [
+            (
+                "read_file",
+                "Read file contents from the active workspace overlay",
+                json!({ "path": "string", "offset?": "integer", "limit?": "integer" }),
+            ),
+            (
+                "write_file",
+                "Atomically write file contents inside the active workspace overlay",
+                json!({ "path": "string", "content": "string" }),
+            ),
+            (
+                "edit_file",
+                "Exact string replacement inside a workspace file",
+                json!({ "path": "string", "old_str": "string", "new_str": "string", "replace_all?": "boolean" }),
+            ),
+            (
+                "shell",
+                "Execute a bounded OS-sandboxed shell command inside the active overlay",
+                json!({ "command": "string", "timeout_secs?": "integer" }),
+            ),
+        ];
+
+        for (name, desc, schema) in builtins {
+            if capabilities.allows_act_verb(name) && capability_pattern_matches(pattern, name) {
+                let approval = approval_str(self.config.approval_for(name));
+                seen.insert(name.to_owned());
+                results.push(CapabilitySchema {
+                    name: name.to_owned(),
+                    description: desc.to_owned(),
+                    args_schema: schema,
+                    approval: approval.to_owned(),
+                });
+            }
+        }
+
+        for (action_name, cfg) in &self.config.actions {
+            if seen.contains(action_name)
+                || !capabilities.allows_act_verb(action_name)
+                || !capability_pattern_matches(pattern, action_name)
+            {
+                continue;
+            }
+            if matches!(cfg.approval, ApprovalPolicy::Deny) {
+                continue;
+            }
+
+            let (description, args_schema) = if let Some((server, tool)) = cfg.parse_mcp_driver() {
+                let mcp_tool = self
+                    .mcp
+                    .lock()
+                    .ok()
+                    .and_then(|mut mgr| mgr.list_tools(server).ok())
+                    .and_then(|tools| tools.into_iter().find(|t| t.name == tool));
+                match mcp_tool {
+                    Some(info) => (
+                        cfg.description
+                            .clone()
+                            .filter(|d| !d.is_empty())
+                            .unwrap_or(info.description),
+                        info.input_schema,
+                    ),
+                    None => (
+                        cfg.description
+                            .clone()
+                            .unwrap_or_else(|| format!("MCP tool mcp://{server}/{tool}")),
+                        json!({ "type": "object" }),
+                    ),
+                }
+            } else {
+                (
+                    cfg.description
+                        .clone()
+                        .unwrap_or_else(|| format!("Configured host action '{action_name}'")),
+                    json!({ "type": "object" }),
+                )
+            };
+
+            seen.insert(action_name.clone());
+            results.push(CapabilitySchema {
+                name: action_name.clone(),
+                description,
+                args_schema,
+                approval: approval_str(cfg.approval).to_owned(),
+            });
+        }
+
+        results
+    }
+}
+
+fn approval_str(policy: ApprovalPolicy) -> &'static str {
+    match policy {
+        ApprovalPolicy::Auto => "auto",
+        ApprovalPolicy::Human => "human",
+        ApprovalPolicy::Deny => "deny",
+    }
+}
+
+fn capability_pattern_matches(pattern: &str, name: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    if let Some(prefix) = trimmed.strip_suffix(".*") {
+        return name == prefix
+            || name.starts_with(&format!("{prefix}."))
+            || name.starts_with(&format!("{prefix}_"));
+    }
+    if let Some(prefix) = trimmed.strip_suffix('*') {
+        return name.starts_with(prefix);
+    }
+    name == trimmed
+}
+
+/// Detects mutating `git` subcommands inside a shell command string so attenuated
+/// child overlays cannot corrupt `.git` state via `shell`.
+fn detect_mutating_git_subcommand(cmd: &str) -> Option<&'static str> {
+    let mut tokens = cmd.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        let clean = tok.trim_matches(|c: char| matches!(c, ';' | '&' | '|' | '(' | ')'));
+        if clean == "git" || clean.ends_with("/git") {
+            while let Some(&next) = tokens.peek() {
+                if next == "-C" || next == "-c" || next == "--git-dir" || next == "--work-tree" {
+                    let _ = tokens.next();
+                    let _ = tokens.next();
+                } else if next.starts_with('-') {
+                    let _ = tokens.next();
+                } else {
+                    break;
+                }
+            }
+            if let Some(sub) = tokens.next() {
+                let sub = sub.trim_matches(|c: char| matches!(c, ';' | '&' | '|' | ')'));
+                let matched = match sub {
+                    "commit" => Some("commit"),
+                    "reset" => Some("reset"),
+                    "checkout" => Some("checkout"),
+                    "push" => Some("push"),
+                    "rebase" => Some("rebase"),
+                    "merge" => Some("merge"),
+                    "clean" => Some("clean"),
+                    "switch" => Some("switch"),
+                    "revert" => Some("revert"),
+                    "cherry-pick" => Some("cherry_pick"),
+                    _ => None,
+                };
+                if matched.is_some() {
+                    return matched;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Applies recorded [`FileMutation`]s to `store`, invoking [`BasisStore::update_observed`]

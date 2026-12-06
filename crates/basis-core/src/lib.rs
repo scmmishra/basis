@@ -15,8 +15,8 @@ mod error;
 mod hash;
 mod timeline;
 
-pub use budget::{Budget, BudgetLimits, BudgetSpend};
-pub use capability::CapabilitySet;
+pub use budget::{Budget, BudgetLimits, BudgetReservation, BudgetSpend};
+pub use capability::{is_mutating_git_verb, CapabilitySet};
 pub use cell::{Cell, Provenance, Receipt};
 pub use error::{BudgetResource, CapabilityKind, CoreError};
 pub use hash::{BlobHash, CellId, Hash};

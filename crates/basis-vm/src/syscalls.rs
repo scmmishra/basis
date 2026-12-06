@@ -1,11 +1,14 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
 use basis_core::{BudgetLimits, CapabilityKind, CapabilitySet, Cell, CellId, Provenance, Receipt};
 use basis_store::{BasisStore, QueryFilter, StoreError};
-use mlua::{Lua, LuaSerdeExt, MultiValue, Scope, Table, Value};
+use mlua::{Lua, LuaSerdeExt, MultiValue, RegistryKey, Scope, Table, Value};
 
 use crate::host::{ActionRequest, HostCallbacks, OracleRequest, SpawnHandle, SpawnRequest};
 use crate::vm::{SyscallRecord, TurnOutcome};
@@ -88,8 +91,11 @@ pub(crate) struct TurnContext<'a, 'h> {
     pub(crate) turn_capabilities: CapabilitySet,
     pub(crate) syscalls: Vec<SyscallRecord>,
     pub(crate) pinned_lenses: Vec<CellId>,
+    pub(crate) ephemeral_pins: Vec<CellId>,
     pub(crate) replies: Vec<String>,
     pub(crate) done_cell: Option<Cell>,
+    pub(crate) skill_cache: BTreeMap<String, RegistryKey>,
+    pub(crate) loading_skills: BTreeSet<String>,
 }
 
 impl<'a, 'h> TurnContext<'a, 'h> {
@@ -103,8 +109,11 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             turn_capabilities,
             syscalls: Vec::new(),
             pinned_lenses: Vec::new(),
+            ephemeral_pins: Vec::new(),
             replies: Vec::new(),
             done_cell: None,
+            skill_cache: BTreeMap::new(),
+            loading_skills: BTreeSet::new(),
         }
     }
 
@@ -112,6 +121,7 @@ impl<'a, 'h> TurnContext<'a, 'h> {
         TurnOutcome {
             syscalls: self.syscalls,
             pinned_lenses: self.pinned_lenses,
+            ephemeral_pins: self.ephemeral_pins,
             replies: self.replies,
             done_cell: self.done_cell,
         }
@@ -124,9 +134,16 @@ impl<'a, 'h> TurnContext<'a, 'h> {
         });
     }
 
-    fn pin_id(&mut self, id: CellId) {
-        if !self.pinned_lenses.contains(&id) {
-            self.pinned_lenses.push(id);
+    fn pin_id(&mut self, id: CellId, ephemeral: bool) {
+        if ephemeral {
+            if !self.pinned_lenses.contains(&id) && !self.ephemeral_pins.contains(&id) {
+                self.ephemeral_pins.push(id);
+            }
+        } else {
+            self.ephemeral_pins.retain(|&cid| cid != id);
+            if !self.pinned_lenses.contains(&id) {
+                self.pinned_lenses.push(id);
+            }
         }
     }
 }
@@ -148,12 +165,23 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
         .map_err(map_setup_err)?;
     globals.set("get", get_fn).map_err(map_setup_err)?;
 
-    // put(key, val) -> Cell
-    let put_fn = scope
-        .create_function(move |lua, (key, val): (Option<String>, Value)| {
+    // peek(key_or_id) -> Cell | nil (untracked read; does NOT modify turn read_set)
+    let peek_fn = scope
+        .create_function(move |lua, key_or_id: String| {
             let mut c = enter_syscall(ctx)?;
-            syscall_put(lua, &mut c, key, val).map_err(to_lua_err)
+            syscall_peek(lua, &mut c, key_or_id).map_err(to_lua_err)
         })
+        .map_err(map_setup_err)?;
+    globals.set("peek", peek_fn).map_err(map_setup_err)?;
+
+    // put(key, val [, opts]) -> Cell
+    let put_fn = scope
+        .create_function(
+            move |lua, (key, val, opts): (Option<String>, Value, Option<Table>)| {
+                let mut c = enter_syscall(ctx)?;
+                syscall_put(lua, &mut c, key, val, opts).map_err(to_lua_err)
+            },
+        )
         .map_err(map_setup_err)?;
     globals.set("put", put_fn).map_err(map_setup_err)?;
 
@@ -194,6 +222,17 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
         })
         .map_err(map_setup_err)?;
     globals.set("merge", merge_fn).map_err(map_setup_err)?;
+
+    // drop_timeline(name, reason) -> Cell (negative-knowledge epitaph `dead_end:<name>`)
+    let drop_fn = scope
+        .create_function(move |lua, (name, reason): (String, String)| {
+            let mut c = enter_syscall(ctx)?;
+            syscall_drop_timeline(lua, &mut c, name, reason).map_err(to_lua_err)
+        })
+        .map_err(map_setup_err)?;
+    globals
+        .set("drop_timeline", drop_fn)
+        .map_err(map_setup_err)?;
 
     // act(action, args) -> Cell (Observed)
     let act_fn = scope
@@ -259,6 +298,16 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
         .set("await_all", await_fn)
         .map_err(map_setup_err)?;
 
+    // require("skills.<name>") -> cached sandboxed Luau user-space skill module
+    let require_fn = scope
+        .create_function(move |lua, module_name: String| {
+            syscall_require(lua, ctx, module_name)
+        })
+        .map_err(map_setup_err)?;
+    globals
+        .set("require", require_fn)
+        .map_err(map_setup_err)?;
+
     Ok(())
 }
 
@@ -274,15 +323,50 @@ fn syscall_get(lua: &Lua, c: &mut TurnContext<'_, '_>, id_str: String) -> Result
     cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)
 }
 
+fn syscall_peek(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    key_or_id: String,
+) -> Result<Value, VmError> {
+    c.record_syscall("peek", &key_or_id);
+    let found = if let Ok(id) = CellId::from_str(&key_or_id) {
+        c.store
+            .peek(id)
+            .cloned()
+            .or_else(|| c.store.peek_by_key(&key_or_id).cloned())
+    } else {
+        c.store.peek_by_key(&key_or_id).cloned()
+    };
+
+    let Some(cell) = found else {
+        return Ok(Value::Nil);
+    };
+    let payload = c.store.read_blob(cell.payload_ref())?;
+    let tbl = cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)?;
+    Ok(Value::Table(tbl))
+}
+
 fn syscall_put(
     lua: &Lua,
     c: &mut TurnContext<'_, '_>,
     key: Option<String>,
     val: Value,
+    opts: Option<Table>,
 ) -> Result<Table, VmError> {
     c.record_syscall("put", key.as_deref().unwrap_or("<anonymous>"));
     let payload = lua_value_to_bytes(lua, val)?;
-    let cell = c.store.put(key, &payload)?;
+
+    let explicit_deps = if let Some(ref tbl) = opts {
+        validate_known_table_keys("put", tbl, &["deps"])?;
+        extract_optional_cell_id_list("put", Some(tbl), "deps")?
+    } else {
+        None
+    };
+
+    let cell = match explicit_deps {
+        Some(deps) => c.store.put_with_deps(key, &payload, deps)?,
+        None => c.store.put(key, &payload)?,
+    };
     cell_to_lua(lua, &cell, &payload).map_err(map_lua_err)
 }
 
@@ -294,6 +378,38 @@ fn syscall_query(
     c.record_syscall("query", "filter");
     let parsed = parse_query_table(filter_opt)?;
 
+    if let Some(cap_pattern) = parsed.capabilities {
+        let active_caps = c.store.active_timeline().capabilities().clone();
+        let schemas = c.host.actions.list_capabilities(&cap_pattern, &active_caps);
+        let result = lua.create_table().map_err(map_lua_err)?;
+        let mut idx = 1usize;
+        for schema in schemas {
+            if !c.turn_capabilities.allows_act_verb(&schema.name)
+                || !active_caps.allows_act_verb(&schema.name)
+            {
+                continue;
+            }
+            let entry = lua.create_table().map_err(map_lua_err)?;
+            entry.set("name", schema.name).map_err(map_lua_err)?;
+            entry
+                .set("description", schema.description)
+                .map_err(map_lua_err)?;
+            entry
+                .set("approval", schema.approval)
+                .map_err(map_lua_err)?;
+            let args_lua = lua
+                .to_value(&schema.args_schema)
+                .map_err(map_lua_err)?;
+            entry
+                .set("args_schema", args_lua)
+                .map_err(map_lua_err)?;
+            result.set(idx, entry).map_err(map_lua_err)?;
+            idx += 1;
+        }
+        return Ok(result);
+    }
+
+    let ephemeral = parsed.ephemeral;
     let cells = match parsed.pin_mode {
         PinMode::ExplicitIds(ids) if !parsed.has_filter_fields => {
             let mut out = Vec::with_capacity(ids.len());
@@ -303,7 +419,7 @@ fn syscall_query(
                     .peek(id)
                     .cloned()
                     .ok_or(StoreError::CellNotFound(id))?;
-                c.pin_id(id);
+                c.pin_id(id, ephemeral);
                 out.push(cell);
             }
             out
@@ -313,14 +429,14 @@ fn syscall_query(
                 if c.store.peek(id).is_none() {
                     return Err(VmError::Store(StoreError::CellNotFound(id)));
                 }
-                c.pin_id(id);
+                c.pin_id(id, ephemeral);
             }
             c.store.query(&parsed.filter)?
         }
         PinMode::PinMatched => {
             let cells = c.store.query(&parsed.filter)?;
             for cell in &cells {
-                c.pin_id(cell.id());
+                c.pin_id(cell.id(), ephemeral);
             }
             cells
         }
@@ -334,6 +450,27 @@ fn syscall_query(
         result.set(idx + 1, tbl).map_err(map_lua_err)?;
     }
     Ok(result)
+}
+
+fn syscall_drop_timeline(
+    lua: &Lua,
+    c: &mut TurnContext<'_, '_>,
+    name: String,
+    reason: String,
+) -> Result<Table, VmError> {
+    c.record_syscall("drop_timeline", &name);
+    let allowed = c
+        .store
+        .is_timeline_descendant_or_eq(&c.turn_root_timeline, &name)?;
+    if !allowed {
+        return Err(VmError::TimelineAccessDenied {
+            turn_root: c.turn_root_timeline.clone(),
+            target: name,
+        });
+    }
+    let epitaph_cell = c.store.drop_timeline_with_epitaph(&name, &reason)?;
+    let payload = c.store.read_blob(epitaph_cell.payload_ref())?;
+    cell_to_lua(lua, &epitaph_cell, &payload).map_err(map_lua_err)
 }
 
 fn syscall_fork(lua: &Lua, c: &mut TurnContext<'_, '_>, name: String) -> Result<Table, VmError> {
@@ -519,7 +656,7 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
     let parent = c.store.active_timeline();
     let req_caps = match opts.get::<Value>("capabilities").map_err(map_lua_err)? {
         Value::Nil => {
-            let mut inherited = parent.capabilities().clone();
+            let mut inherited = parent.capabilities().without_mutating_git();
             inherited.max_fork_depth = inherited.max_fork_depth.saturating_sub(1);
             inherited
         }
@@ -604,6 +741,144 @@ fn syscall_await_all(
         results.push_back(Value::Table(lua_cell));
     }
     Ok(results)
+}
+
+fn syscall_require(
+    lua: &Lua,
+    ctx: &RefCell<TurnContext<'_, '_>>,
+    module_name: String,
+) -> mlua::Result<Value> {
+    let segments = validate_skill_module_name(&module_name).map_err(to_lua_err)?;
+
+    let skills_root = {
+        let mut c = enter_syscall(ctx)?;
+        c.record_syscall("require", &module_name);
+
+        if let Some(cached_key) = c.skill_cache.get(&module_name) {
+            return lua.registry_value::<Value>(cached_key);
+        }
+
+        if !c.loading_skills.insert(module_name.clone()) {
+            return Err(to_lua_err(VmError::InvalidArgument {
+                syscall: "require".to_owned(),
+                detail: format!("circular skill require detected for '{module_name}'"),
+            }));
+        }
+
+        c.store.root().join("skills")
+    };
+
+    let eval_result = load_and_eval_skill(lua, &skills_root, &module_name, &segments);
+
+    match eval_result {
+        Ok(val) => {
+            let mut c = ctx.try_borrow_mut().map_err(|e| {
+                mlua::Error::RuntimeError(format!("re-entrant skill require borrow error: {e}"))
+            })?;
+            c.loading_skills.remove(&module_name);
+            let reg_key = lua.create_registry_value(val.clone())?;
+            c.skill_cache.insert(module_name, reg_key);
+            Ok(val)
+        }
+        Err(err) => {
+            if let Ok(mut c) = ctx.try_borrow_mut() {
+                c.loading_skills.remove(&module_name);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn validate_skill_module_name(module_name: &str) -> Result<Vec<String>, VmError> {
+    let Some(rest) = module_name.strip_prefix("skills.") else {
+        return Err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: format!(
+                "restricted require() only permits 'skills.<name>' modules, got '{module_name}'"
+            ),
+        });
+    };
+
+    if rest.is_empty() {
+        return Err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: "skill module name after 'skills.' must not be empty".to_owned(),
+        });
+    }
+
+    let mut segments = Vec::new();
+    for seg in rest.split('.') {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(VmError::InvalidArgument {
+                syscall: "require".to_owned(),
+                detail: format!(
+                    "invalid skill module segment '{seg}' in '{module_name}' (allowed: [A-Za-z0-9_-])"
+                ),
+            });
+        }
+        segments.push(seg.to_owned());
+    }
+
+    Ok(segments)
+}
+
+fn load_and_eval_skill(
+    lua: &Lua,
+    skills_root: &Path,
+    module_name: &str,
+    segments: &[String],
+) -> mlua::Result<Value> {
+    let canon_root = fs::canonicalize(skills_root).map_err(|_| {
+        to_lua_err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: format!("skill '{module_name}' not found (.basis/skills directory missing)"),
+        })
+    })?;
+
+    let mut rel_base = canon_root.clone();
+    for seg in segments {
+        rel_base.push(seg);
+    }
+
+    let luau_path = rel_base.with_extension("luau");
+    let lua_path = rel_base.with_extension("lua");
+    let candidate = if luau_path.exists() {
+        luau_path
+    } else if lua_path.exists() {
+        lua_path
+    } else {
+        return Err(to_lua_err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: format!("skill module '{module_name}' not found under .basis/skills/"),
+        }));
+    };
+
+    let canon_candidate = fs::canonicalize(&candidate).map_err(|e| {
+        to_lua_err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: format!("failed to canonicalize skill '{module_name}': {e}"),
+        })
+    })?;
+
+    if !canon_candidate.starts_with(&canon_root) || !canon_candidate.is_file() {
+        return Err(to_lua_err(VmError::InvalidArgument {
+            syscall: "require".to_owned(),
+            detail: format!("skill '{module_name}' resolves outside .basis/skills/ sandbox"),
+        }));
+    }
+
+    let source = fs::read_to_string(&canon_candidate).map_err(|e| {
+        to_lua_err(VmError::RuntimeError(format!(
+            "failed to read skill '{module_name}': {e}"
+        )))
+    })?;
+
+    let chunk_name = format!("@{module_name}");
+    lua.load(&source).set_name(chunk_name).eval::<Value>()
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +978,8 @@ enum PinMode {
 struct ParsedQuery {
     filter: QueryFilter,
     pin_mode: PinMode,
+    ephemeral: bool,
+    capabilities: Option<String>,
     has_filter_fields: bool,
 }
 
@@ -714,18 +991,15 @@ const KNOWN_QUERY_KEYS: &[&str] = &[
     "key_prefix",
     "text_contains",
     "pin",
+    "ephemeral",
+    "capabilities",
 ];
 
-fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
-    let Some(tbl) = table_opt else {
-        return Ok(ParsedQuery {
-            filter: QueryFilter::all(),
-            pin_mode: PinMode::None,
-            has_filter_fields: false,
-        });
-    };
-
-    // Reject unknown/misspelled filter keys instead of silently widening the query.
+fn validate_known_table_keys(
+    syscall: &str,
+    tbl: &Table,
+    allowed: &[&str],
+) -> Result<(), VmError> {
     for pair in tbl.pairs::<Value, Value>() {
         let (key_val, _) = pair.map_err(map_lua_err)?;
         let key_str = match key_val {
@@ -733,26 +1007,45 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
                 .to_str()
                 .map(|st| st.to_owned())
                 .map_err(|e| VmError::InvalidArgument {
-                    syscall: "query".to_owned(),
-                    detail: format!("invalid UTF-8 filter key: {e}"),
+                    syscall: syscall.to_owned(),
+                    detail: format!("invalid UTF-8 option key: {e}"),
                 })?,
             other => {
                 return Err(VmError::InvalidArgument {
-                    syscall: "query".to_owned(),
+                    syscall: syscall.to_owned(),
                     detail: format!(
-                        "query filter keys must be strings, got {}",
+                        "option keys must be strings, got {}",
                         other.type_name()
                     ),
                 });
             }
         };
-        if !KNOWN_QUERY_KEYS.contains(&key_str.as_str()) {
+        if !allowed.contains(&key_str.as_str()) {
             return Err(VmError::InvalidArgument {
-                syscall: "query".to_owned(),
-                detail: format!("unknown query filter key '{key_str}'"),
+                syscall: syscall.to_owned(),
+                detail: format!("unknown {syscall} option key '{key_str}'"),
             });
         }
     }
+    Ok(())
+}
+
+fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
+    let Some(tbl) = table_opt else {
+        return Ok(ParsedQuery {
+            filter: QueryFilter::all(),
+            pin_mode: PinMode::None,
+            ephemeral: false,
+            capabilities: None,
+            has_filter_fields: false,
+        });
+    };
+
+    // Reject unknown/misspelled filter keys instead of silently widening the query.
+    validate_known_table_keys("query", &tbl, KNOWN_QUERY_KEYS)?;
+
+    let capabilities = opt_string_field("query", &tbl, "capabilities")?;
+    let ephemeral = opt_bool_field("query", &tbl, "ephemeral")?.unwrap_or(false);
 
     let mut filter = QueryFilter::default();
     let mut has_filter_fields = false;
@@ -827,6 +1120,8 @@ fn parse_query_table(table_opt: Option<Table>) -> Result<ParsedQuery, VmError> {
     Ok(ParsedQuery {
         filter,
         pin_mode,
+        ephemeral,
+        capabilities,
         has_filter_fields,
     })
 }
