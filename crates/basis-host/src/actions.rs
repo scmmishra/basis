@@ -154,7 +154,7 @@ impl HostActionDriver {
             "write_file" => self.exec_write_file(&request.args, capabilities),
             "edit_file" => self.exec_edit_file(&request.args, capabilities),
             "shell" => self.exec_shell(&request.args, capabilities),
-            other => self.exec_scoped_action(other, &request.args),
+            other => self.exec_scoped_action(other, &request.args, capabilities),
         }
     }
 
@@ -401,6 +401,8 @@ impl HostActionDriver {
             overlays.overlay_dir(&timeline)?.to_path_buf()
         };
 
+        let allow_network =
+            self.config.allows_network("shell") && !capabilities.network_hosts.is_empty();
         let shell_args = vec!["-c".to_owned(), command_str.to_owned()];
         let out = run_command_bounded(
             "/bin/sh",
@@ -409,6 +411,7 @@ impl HostActionDriver {
             timeout_secs,
             self.sandbox_mode,
             true,
+            allow_network,
         )?;
 
         let payload = serde_json::to_vec(&json!({
@@ -427,6 +430,7 @@ impl HostActionDriver {
         &self,
         action_name: &str,
         args: &serde_json::Value,
+        capabilities: &CapabilitySet,
     ) -> Result<ActionOutput, HostError> {
         let cfg = self
             .config
@@ -447,6 +451,13 @@ impl HostActionDriver {
             return Ok(ActionOutput {
                 key: Some(format!("mcp:{action_name}")),
                 payload,
+            });
+        }
+
+        if cfg.network && capabilities.network_hosts.is_empty() {
+            return Err(HostError::CapabilityDenied {
+                kind: CapabilityKind::NetworkHost,
+                target: action_name.to_owned(),
             });
         }
 
@@ -477,6 +488,7 @@ impl HostActionDriver {
             cfg.effective_timeout_secs(),
             self.sandbox_mode,
             true,
+            cfg.network,
         )?;
 
         let payload = serde_json::to_vec(&json!({
@@ -529,7 +541,11 @@ impl ActionHandler for HostActionDriver {
             ),
             (
                 "shell",
-                "Execute a bounded OS-sandboxed shell command inside the active overlay",
+                if self.config.allows_network("shell") && !capabilities.network_hosts.is_empty() {
+                    "Execute a bounded OS-sandboxed shell command inside the active overlay (network enabled)"
+                } else {
+                    "Execute a bounded OS-sandboxed shell command inside the active overlay (offline)"
+                },
                 json!({ "command": "string", "timeout_secs?": "integer" }),
             ),
         ];

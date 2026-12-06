@@ -622,3 +622,123 @@ fn end_to_end_luau_turn_reads_edits_and_verifies_with_hash_pinned_oracle() {
         "expected VmError::OracleTampered inside Luau, got {err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 7. Opt-in `network = true` on [actions.*] + CapabilitySet attenuation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn opt_in_network_action_respects_config_and_capability_attenuation() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let overlays_tmp = TempDir::new().unwrap();
+    let main_ws = TempDir::new().unwrap();
+
+    // Start an ephemeral local loopback TCP server (deterministic, zero external internet).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(b"pong\n");
+        }
+    });
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+approval = "auto"
+
+[actions.local_ping]
+command = ["python3", "-c", "import socket, sys; s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2); print(s.recv(16).decode().strip())", "{port}"]
+approval = "auto"
+network = true
+"#,
+    )
+    .unwrap();
+
+    assert!(!cfg.allows_network("shell"));
+    assert!(cfg.allows_network("local_ping"));
+    assert!(cfg.has_any_network_action());
+
+    let overlays = Arc::new(Mutex::new(
+        OverlayManager::new(overlays_tmp.path(), main_ws.path()).unwrap(),
+    ));
+    let active = Arc::new(Mutex::new("main".to_owned()));
+    let mut driver = HostActionDriver::new(
+        cfg,
+        overlays,
+        active,
+        ShellSandboxMode::AllowUnsandboxedFallback,
+    );
+
+    // 1. Without `network_hosts` capability, a `network = true` scoped action is denied.
+    let offline_caps = CapabilitySet {
+        fs_globs: set(&["**"]),
+        act_verbs: set(&["shell", "local_ping"]),
+        oracles: set(&[]),
+        network_hosts: set(&[]),
+        max_fork_depth: 2,
+    };
+    let denied = driver.execute_host(
+        &ActionRequest {
+            action: "local_ping".to_owned(),
+            args: json!({ "port": port }),
+        },
+        &offline_caps,
+    );
+    assert!(matches!(
+        denied,
+        Err(HostError::CapabilityDenied {
+            kind: basis_core::CapabilityKind::NetworkHost,
+            ..
+        })
+    ));
+
+    // 2. With `network_hosts = { "*" }`, `shell` (network = false) STILL blocks loopback on macOS Seatbelt.
+    let net_caps = CapabilitySet {
+        fs_globs: set(&["**"]),
+        act_verbs: set(&["shell", "local_ping"]),
+        oracles: set(&[]),
+        network_hosts: set(&["*"]),
+        max_fork_depth: 2,
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let shell_out = driver
+            .execute_host(
+                &ActionRequest {
+                    action: "shell".to_owned(),
+                    args: json!({
+                        "command": format!(
+                            "python3 -c \"import socket; socket.create_connection(('127.0.0.1', {port}), timeout=1)\""
+                        )
+                    }),
+                },
+                &net_caps,
+            )
+            .unwrap();
+        let shell_json: serde_json::Value = serde_json::from_slice(&shell_out.payload).unwrap();
+        assert_ne!(
+            shell_json["exit_code"], 0,
+            "shell with network=false must remain blocked by Seatbelt"
+        );
+    }
+
+    // 3. `local_ping` (network = true + network_hosts = "*") succeeds and still runs sandboxed.
+    let ping_out = driver
+        .execute_host(
+            &ActionRequest {
+                action: "local_ping".to_owned(),
+                args: json!({ "port": port }),
+            },
+            &net_caps,
+        )
+        .unwrap();
+    let ping_json: serde_json::Value = serde_json::from_slice(&ping_out.payload).unwrap();
+    assert_eq!(ping_json["exit_code"], 0, "stderr: {}", ping_json["stderr"]);
+    assert_eq!(ping_json["stdout"].as_str().unwrap().trim(), "pong");
+
+    let _ = server.join();
+}

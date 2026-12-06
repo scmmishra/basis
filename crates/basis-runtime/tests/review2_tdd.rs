@@ -189,6 +189,7 @@ async fn tdd_multi_gate_approval_and_pcall_sticky_approval() {
             driver: None,
             description: None,
             timeout_secs: None,
+            network: false,
         },
     );
     config.actions.insert(
@@ -199,6 +200,7 @@ async fn tdd_multi_gate_approval_and_pcall_sticky_approval() {
             driver: None,
             description: None,
             timeout_secs: None,
+            network: false,
         },
     );
 
@@ -653,6 +655,7 @@ for line in sys.stdin:
             driver: Some("mcp://envcheck/env".to_owned()),
             description: Some("Check MCP env isolation".to_owned()),
             timeout_secs: None,
+            network: false,
         },
     );
 

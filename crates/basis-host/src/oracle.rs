@@ -144,6 +144,7 @@ impl HostOracleRunner {
             oracle_cfg.timeout_secs,
             self.sandbox_mode,
             false,
+            false,
         )?;
 
         let passed = out.exit_code == 0;

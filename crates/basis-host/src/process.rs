@@ -69,9 +69,10 @@ pub(crate) fn run_command_bounded(
     timeout_secs: u64,
     sandbox_mode: ShellSandboxMode,
     sandboxed: bool,
+    allow_network: bool,
 ) -> Result<CommandOutput, HostError> {
     let mut cmd = if sandboxed {
-        build_sandboxed_command(program, args, overlay_dir, sandbox_mode)?
+        build_sandboxed_command(program, args, overlay_dir, sandbox_mode, allow_network)?
     } else {
         let mut c = Command::new(program);
         c.args(args);
@@ -199,11 +200,12 @@ fn build_sandboxed_command(
     args: &[String],
     overlay_dir: &Path,
     mode: ShellSandboxMode,
+    allow_network: bool,
 ) -> Result<Command, HostError> {
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let profile = macos_seatbelt_profile(overlay_dir);
+            let profile = macos_seatbelt_profile(overlay_dir, allow_network);
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(program).args(args);
             return Ok(cmd);
@@ -241,8 +243,10 @@ fn build_sandboxed_command(
                 }
             }
 
-            cmd.arg("--unshare-net")
-                .arg("--chdir")
+            if !allow_network {
+                cmd.arg("--unshare-net");
+            }
+            cmd.arg("--chdir")
                 .arg(overlay_dir)
                 .arg("--")
                 .arg(program)
@@ -263,6 +267,7 @@ fn build_sandboxed_command(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
+        let _ = allow_network;
         match mode {
             ShellSandboxMode::Enforce => Err(HostError::SandboxUnavailable(
                 "OS sandboxing is only supported on macOS and Linux".to_owned(),
@@ -277,7 +282,7 @@ fn build_sandboxed_command(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_seatbelt_profile(overlay_dir: &Path) -> String {
+fn macos_seatbelt_profile(overlay_dir: &Path, allow_network: bool) -> String {
     let escaped_overlay = escape_seatbelt_path(overlay_dir);
     let escaped_basis = escape_seatbelt_path(&overlay_dir.join(".basis"));
 
@@ -287,11 +292,17 @@ fn macos_seatbelt_profile(overlay_dir: &Path) -> String {
         deny_reads.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
     }
 
+    let network_rule = if allow_network {
+        ""
+    } else {
+        "(deny network*)\n"
+    };
+
     format!(
         "(version 1)\n\
          (allow default)\n\
          {deny_reads}\
-         (deny network*)\n\
+         {network_rule}\
          (deny file-write*)\n\
          (allow file-write* (subpath \"{escaped_overlay}\"))\n\
          (deny file-write* (subpath \"{escaped_basis}\"))\n\

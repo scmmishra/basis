@@ -95,6 +95,7 @@ async fn event_stream_resolves_approval_inline_and_does_not_double_count_audit_t
             driver: None,
             description: None,
             timeout_secs: None,
+            network: false,
         },
     );
 

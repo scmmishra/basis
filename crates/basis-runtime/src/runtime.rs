@@ -1578,12 +1578,16 @@ pub fn default_interactive_capabilities(config: &BasisConfig) -> CapabilitySet {
         act_verbs.insert(action_name.clone());
     }
     let oracles: BTreeSet<String> = config.oracles.keys().cloned().collect();
+    let mut network_hosts = BTreeSet::new();
+    if config.has_any_network_action() {
+        network_hosts.insert("*".to_owned());
+    }
 
     CapabilitySet {
         fs_globs: ["**".to_owned()].into_iter().collect(),
         act_verbs,
         oracles,
-        network_hosts: BTreeSet::new(),
+        network_hosts,
         max_fork_depth: 4,
     }
 }

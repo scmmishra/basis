@@ -33,6 +33,7 @@ approval = "human"
 [actions.shell]
 approval = "human"
 timeout_secs = 30
+# network = false  # set true to allow outbound network inside sandboxed shell
 
 # Example hash-pinned oracle:
 # [oracles.cargo_test]
@@ -415,7 +416,17 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
     if entries.is_empty() {
         println!("No audit entries recorded yet.");
     } else {
-        println!("=== Basis Audit Trail ({} turns) ===", entries.len());
+        let distinct_turns: std::collections::BTreeSet<u64> =
+            entries.iter().map(|e| e.turn).collect();
+        let total_tokens: u64 = entries.iter().map(|e| e.usage.total_tokens()).sum();
+        let total_cache_r: u64 = entries.iter().map(|e| e.usage.cache_read_input_tokens).sum();
+        let total_cents: u64 = entries.iter().map(|e| e.usd_cents).sum();
+
+        println!(
+            "=== Basis Audit Trail ({} turns, {} entries) ===",
+            distinct_turns.len(),
+            entries.len()
+        );
         for entry in &entries {
             let syscalls: Vec<String> = entry
                 .syscalls
@@ -433,9 +444,21 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
                 entry.usage.cache_read_input_tokens,
                 entry.usd_cents
             );
-            println!("  syscalls: {}", if syscalls.is_empty() { "<none>".to_owned() } else { syscalls.join(", ") });
+            println!(
+                "  syscalls: {}",
+                if syscalls.is_empty() {
+                    "<none>".to_owned()
+                } else {
+                    syscalls.join(", ")
+                }
+            );
             println!("  outcome:  {:?}", entry.outcome);
         }
+        println!(
+            "Total: {total_tokens} tokens (cache_r={total_cache_r}) · ${}.{:02}",
+            total_cents / 100,
+            total_cents % 100
+        );
     }
 
     if store_dir.join("meta.redb").is_file() {

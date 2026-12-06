@@ -109,6 +109,10 @@ pub struct ActionConfig {
     /// Optional hard timeout in seconds (defaults to 30s).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Opt-in outbound network access inside the OS sandbox (defaults to `false`/offline).
+    /// Also requires non-empty `network_hosts` on the active timeline's `CapabilitySet`.
+    #[serde(default)]
+    pub network: bool,
 }
 
 impl ActionConfig {
@@ -307,6 +311,19 @@ impl BasisConfig {
             "read_file" | "write_file" | "edit_file" | "shell" => ApprovalPolicy::Auto,
             _ => ApprovalPolicy::Deny,
         }
+    }
+
+    /// Returns `true` if `action` explicitly opted into outbound network access via
+    /// `network = true` in `basis.toml`.
+    #[must_use]
+    pub fn allows_network(&self, action: &str) -> bool {
+        self.actions.get(action).is_some_and(|c| c.network)
+    }
+
+    /// Returns `true` if any configured action in `basis.toml` sets `network = true`.
+    #[must_use]
+    pub fn has_any_network_action(&self) -> bool {
+        self.actions.values().any(|c| c.network)
     }
 }
 
