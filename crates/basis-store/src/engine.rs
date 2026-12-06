@@ -494,6 +494,55 @@ impl BasisStore {
         Ok(&self.active.timeline)
     }
 
+    /// Loads `name` as the in-memory active timeline WITHOUT overwriting the persisted
+    /// active-timeline pointer in `meta.redb` (used by `--readonly` sessions and `basis log`).
+    pub fn checkout_ephemeral(&mut self, name: &str) -> Result<&Timeline, StoreError> {
+        if self.active.timeline.name() == name {
+            return Ok(&self.active.timeline);
+        }
+
+        let next_active = load_active_state(&self.db, name)?;
+        self.active = next_active;
+        self.read_set.clear();
+        Ok(&self.active.timeline)
+    }
+
+    /// Synchronizes the active timeline's live [`Budget`] in RAM and persists it so
+    /// subsequent `spawn()` / `fork()` syscalls attenuate against real remaining allowance.
+    pub fn set_active_budget(&mut self, budget: Budget) -> Result<(), StoreError> {
+        *self.active.timeline.budget_mut() = budget;
+        let record = self
+            .active
+            .record_with_snapshot(self.active.graph.snapshot().clone());
+        self.db.commit(&[], &[&record])?;
+        Ok(())
+    }
+
+    /// Refreshes the root (`"main"`) timeline's [`CapabilitySet`] from updated host
+    /// configuration (`basis.toml`), preserving its existing snapshot and budget.
+    pub fn update_root_capabilities(
+        &mut self,
+        capabilities: CapabilitySet,
+    ) -> Result<(), StoreError> {
+        let Some(mut root_record) = self.db.get_timeline(DEFAULT_ROOT_TIMELINE)? else {
+            return Err(StoreError::TimelineNotFound(
+                DEFAULT_ROOT_TIMELINE.to_owned(),
+            ));
+        };
+        let refreshed = Timeline::root(
+            DEFAULT_ROOT_TIMELINE,
+            capabilities.clone(),
+            *root_record.timeline.budget(),
+        )?;
+        root_record.timeline = refreshed.clone();
+        self.db.commit(&[], &[&root_record])?;
+
+        if self.active.timeline.name() == DEFAULT_ROOT_TIMELINE {
+            self.active.timeline = refreshed;
+        }
+        Ok(())
+    }
+
     /// Drops a non-active timeline (e.g., an unmerged fork). Its orphaned cells and
     /// unreferenced blobs will be reclaimed on the next [`BasisStore::gc`] pass.
     pub fn drop_timeline(&mut self, name: &str) -> Result<(), StoreError> {

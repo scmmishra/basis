@@ -90,12 +90,7 @@ impl HostOracleRunner {
         }
 
         // 4. Resolve argv template and active overlay working directory.
-        let rendered = substitute_argv_template(&oracle_cfg.command, opts)?;
-        let Some((program, rest)) = rendered.split_first() else {
-            return Err(HostError::ConfigInvalid(format!(
-                "oracle '{oracle_name}' has empty command"
-            )));
-        };
+        let mut rendered = substitute_argv_template(&oracle_cfg.command, opts)?;
 
         let timeline = self
             .active_timeline
@@ -108,6 +103,37 @@ impl HostOracleRunner {
                 HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
             })?;
             overlays.overlay_dir(&timeline)?.to_path_buf()
+        };
+
+        // Prevent fork/child oracle bypass: if a pinned script exists in the active overlay
+        // and differs from the approved hash, refuse execution; and always resolve the script
+        // argument to the verified canonical file under `config_base_dir`.
+        if let Some(rel_script) = &oracle_cfg.script {
+            let canon_base = std::fs::canonicalize(&self.config_base_dir)?;
+            let pinned_script_abs = std::fs::canonicalize(canon_base.join(rel_script))?;
+            if overlay_dir != canon_base && overlay_dir.join(rel_script).exists() {
+                let overlay_hash = oracle_cfg.compute_hash(&overlay_dir)?;
+                if overlay_hash != oracle_cfg.pinned_hash {
+                    return Err(HostError::OracleTampered {
+                        oracle: oracle_name.to_owned(),
+                        expected: oracle_cfg.pinned_hash,
+                        actual: overlay_hash,
+                    });
+                }
+            }
+            let rel_str = rel_script.to_string_lossy();
+            let pinned_str = pinned_script_abs.to_string_lossy().into_owned();
+            for arg in &mut rendered {
+                if arg == rel_str.as_ref() || arg.strip_prefix("./") == Some(rel_str.as_ref()) {
+                    *arg = pinned_str.clone();
+                }
+            }
+        }
+
+        let Some((program, rest)) = rendered.split_first() else {
+            return Err(HostError::ConfigInvalid(format!(
+                "oracle '{oracle_name}' has empty command"
+            )));
         };
 
         // 5. Execute oracle command inside the active overlay with hard timeout.

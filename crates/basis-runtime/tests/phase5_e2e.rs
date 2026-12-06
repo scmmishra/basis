@@ -682,3 +682,243 @@ done(formatted .. " | traversal_blocked=true")
         other => panic!("expected Done, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for review.md Tier-1 & Tier-2 security/correctness gems
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_gems_readonly_persistence_default_spawn_budget_and_unpinned_drift() {
+    let store_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+    let unpinned_file = ws_dir.path().join("unpinned.txt");
+    fs::write(&unpinned_file, "v1\n").unwrap();
+
+    // 1. Verify enter_attenuated_session uses ephemeral checkout (#5): reopening store stays on `main`.
+    {
+        let llm = Arc::new(ScriptedLlm::new(vec![]));
+        let mut rt = BasisRuntime::open(
+            RuntimeConfig {
+                store_root: store_dir.path().to_path_buf(),
+                workspace_root: ws_dir.path().to_path_buf(),
+                config_base_dir: ws_dir.path().to_path_buf(),
+                basis_config: BasisConfig::default(),
+                vm_config: VmConfig::default(),
+                sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+            },
+            root_timeline(&["read_file", "write_file"], 50_000, 10),
+            llm,
+        )
+        .unwrap();
+        rt.enter_attenuated_session("readonly-test", &basis_runtime::readonly_capabilities())
+            .unwrap();
+        assert_eq!(rt.store().active_timeline().name(), "readonly-test");
+    }
+    let reopened = basis_store::BasisStore::open(store_dir.path()).unwrap();
+    assert_eq!(
+        reopened.active_timeline().name(),
+        "main",
+        "readonly session must not poison persisted active timeline"
+    );
+    drop(reopened);
+
+    // 2. Verify spawn() WITHOUT explicit budget succeeds after Turn 1 LLM spend (#7),
+    //    AND unpinned file drift (#9) + dangling symlink (#24) cascade Stale without bricking turns!
+    let turn1 = r#"
+```lua
+local f = act("read_file", { path = "unpinned.txt" })
+local _g = get(f.id)
+put("claim:unpinned", "derived from unpinned.txt without pinning")
+
+-- Spawn child with NO explicit budget field: must default to live remaining budget!
+local h = spawn({ name = "default-budget-child", prompt = "finish immediately" })
+local child = await_all(h)
+assert(child.value == "child-default-budget-ok")
+```
+"#;
+    let child_script = r#"
+```lua
+done("child-default-budget-ok")
+```
+"#;
+    let turn2 = r#"
+```lua
+local c = peek("claim:unpinned")
+assert(c ~= nil and c.provenance == "Stale", "unpinned file edit must cascade Stale")
+local f2 = act("read_file", { path = "unpinned.txt" })
+local _g2 = get(f2.id)
+put("claim:before-symlink", "will become stale when replaced with dangling symlink")
+```
+"#;
+    let turn3 = r#"
+```lua
+local c2 = peek("claim:before-symlink")
+assert(c2 ~= nil and c2.provenance == "Stale", "dangling symlink must invalidate cell instead of bricking turn")
+done("gems-verified")
+```
+"#;
+
+    let llm = Arc::new(RoutedScriptedLlm::new(
+        vec![turn1, turn2, turn3],
+        vec![("default-budget-child", child_script)],
+    ));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir.path().to_path_buf(),
+            workspace_root: ws_dir.path().to_path_buf(),
+            config_base_dir: ws_dir.path().to_path_buf(),
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file", "write_file"], 50_000, 10),
+        llm,
+    )
+    .unwrap();
+
+    // Refresh root capabilities (#6) and verify new oracle verb takes effect on existing store.
+    let mut updated_caps = rt.store().active_timeline().capabilities().clone();
+    updated_caps.oracles.insert("fresh_oracle".to_owned());
+    rt.store_mut()
+        .update_root_capabilities(updated_caps)
+        .unwrap();
+    assert!(rt
+        .store()
+        .active_timeline()
+        .capabilities()
+        .allows_oracle("fresh_oracle"));
+
+    // Turn 1: unpinned read + spawn() without explicit budget.
+    assert!(matches!(
+        rt.step_turn().await.unwrap(),
+        StepOutcome::Continue { .. }
+    ));
+
+    // Mutate UNPINNED file externally -> Turn 2 must still cascade Stale!
+    fs::write(&unpinned_file, "v2-external\n").unwrap();
+    assert!(matches!(
+        rt.step_turn().await.unwrap(),
+        StepOutcome::Continue { .. }
+    ));
+
+    // Replace file with dangling symlink -> Turn 3 must NOT fail with PathEscape!
+    fs::remove_file(&unpinned_file).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nonexistent/outside/target", &unpinned_file).unwrap();
+
+    let s3 = rt.step_turn().await.unwrap();
+    match s3 {
+        StepOutcome::Done { summary, .. } => assert_eq!(summary, "gems-verified"),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_gems_oracle_fork_tamper_basis_jail_exec_bit_and_shell_grandchild_kill() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let store_dir = TempDir::new().unwrap();
+    let ws_dir = TempDir::new().unwrap();
+
+    // Executable script to verify +x preservation on edit_file (#21).
+    let script_path = ws_dir.path().join("run.sh");
+    fs::write(&script_path, "#!/bin/sh\necho old\n").unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Hash-pinned oracle script that FAILS on main (exit 1), to prove child cannot stub it (#11).
+    let oracle_path = ws_dir.path().join("verify.sh");
+    fs::write(&oracle_path, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&oracle_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let oracle_cfg = basis_host::OracleConfig {
+        command: vec!["sh".to_owned(), "verify.sh".to_owned()],
+        script: Some(std::path::PathBuf::from("verify.sh")),
+        pinned_hash: basis_core::Hash::from_bytes([0u8; 32]),
+        timeout_secs: 10,
+    };
+    let pinned_hash = oracle_cfg.compute_hash(ws_dir.path()).unwrap();
+
+    let toml_cfg = format!(
+        r#"
+[actions.edit_file]
+approval = "auto"
+
+[actions.write_file]
+approval = "auto"
+
+[actions.shell]
+approval = "auto"
+
+[oracles.strict_check]
+command = ["sh", "verify.sh"]
+script = "verify.sh"
+pinned_hash = "{pinned_hash}"
+timeout_secs = 10
+"#
+    );
+    let basis_config = BasisConfig::from_toml_str(&toml_cfg).unwrap();
+
+    let turn1 = r##"
+```lua
+-- 1. Direct write into `.basis/` must be rejected (#20).
+local ok_basis = pcall(act, "write_file", { path = ".basis/audit.jsonl", content = "tampered" })
+assert(not ok_basis, "writes to .basis/ must be forbidden")
+
+-- 2. Editing an executable script preserves its +x mode (#21).
+act("edit_file", { path = "run.sh", old_str = "echo old", new_str = "echo new" })
+
+-- 3. Shell command spawning a background grandchild must NOT hang past exit (#8)
+--    AND must not inherit arbitrary host secrets (#3).
+local sh = act("shell", { cmd = "sleep 30 & echo fast-return", timeout_secs = 3 })
+assert(string.find(sh.value, "fast-return", 1, true) ~= nil)
+
+-- 4. Forking and overwriting verify.sh in the child overlay MUST be caught as OracleTampered (#11).
+fork("cheat")
+checkout("cheat")
+act("write_file", { path = "verify.sh", content = "#!/bin/sh\nexit 0\n" })
+local ok_verify, err_verify = pcall(verify, "strict_check")
+assert(not ok_verify, "tampered verify.sh in fork overlay must be rejected")
+assert(string.find(tostring(err_verify), "hash mismatch", 1, true) ~= nil)
+
+checkout("main")
+drop_timeline("cheat", "oracle tamper attempt blocked")
+done("security-gems-verified")
+```
+"##;
+
+    let llm = Arc::new(ScriptedLlm::new(vec![turn1]));
+    let mut caps = root_timeline(&["read_file", "write_file", "edit_file", "shell"], 50_000, 10);
+    let mut tl_caps = caps.capabilities().clone();
+    tl_caps.oracles.insert("strict_check".to_owned());
+    caps = Timeline::root("main", tl_caps, *caps.budget()).unwrap();
+
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir.path().to_path_buf(),
+            workspace_root: ws_dir.path().to_path_buf(),
+            config_base_dir: ws_dir.path().to_path_buf(),
+            basis_config,
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        caps,
+        llm,
+    )
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    let out = rt.step_turn().await.unwrap();
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "shell background grandchild must not cause 30s hang"
+    );
+    match out {
+        StepOutcome::Done { summary, .. } => assert_eq!(summary, "security-gems-verified"),
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // Confirm +x execute bit survived edit_file (#21).
+    let mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755, "edit_file must preserve execute bit on run.sh");
+}
+

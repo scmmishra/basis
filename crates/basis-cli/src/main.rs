@@ -160,6 +160,18 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     let mut runtime = BasisRuntime::open(runtime_cfg, root_timeline, Arc::new(client))
         .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
 
+    // Refresh `main` root capabilities from current `basis.toml` so newly added actions,
+    // oracles, and MCP tools take effect without deleting `.basis/`.
+    if !readonly {
+        runtime
+            .store_mut()
+            .update_root_capabilities(default_interactive_capabilities(&config))
+            .map_err(|e| format!("failed to refresh root capabilities from basis.toml: {e}"))?;
+        if runtime.store().active_timeline().name() != "main" {
+            let _ = runtime.store_mut().checkout("main");
+        }
+    }
+
     if readonly {
         let ro_caps = readonly_capabilities();
         let active_caps = runtime.store().active_timeline().capabilities();
@@ -349,7 +361,7 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
         let mut store = BasisStore::open(&store_dir)
             .map_err(|e| format!("failed to open .basis/ store: {e}"))?;
         if let Some(last_timeline) = entries.last().map(|e| e.timeline.as_str()) {
-            let _ = store.checkout(last_timeline);
+            let _ = store.checkout_ephemeral(last_timeline);
         }
         let cells = store
             .query(&QueryFilter::all())

@@ -4,15 +4,20 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::llm::{LlmClient, LlmResponse, TokenUsage};
 use crate::viewport::RenderedViewport;
 use crate::RuntimeError;
+
+static CRED_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default Anthropic API origin.
 pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -143,6 +148,7 @@ pub struct AnthropicClient {
     base_url: String,
     model: String,
     max_tokens: u32,
+    refresh_lock: Arc<AsyncMutex<()>>,
 }
 
 impl AnthropicClient {
@@ -291,6 +297,7 @@ impl AnthropicClient {
             base_url,
             model: model.into(),
             max_tokens,
+            refresh_lock: Arc::new(AsyncMutex::new(())),
         })
     }
 
@@ -331,14 +338,31 @@ impl AnthropicClient {
     }
 
     async fn resolve_access_token(&self, force_refresh: bool) -> Result<String, RuntimeError> {
+        // Fast path without locking when the on-disk token is still fresh.
+        if !force_refresh {
+            let creds = read_credentials_file(&self.credentials_path)?;
+            let now = unix_now_secs()?;
+            let is_fresh = match creds.expires_at {
+                None => true,
+                Some(expires_at) => {
+                    now < expires_at.saturating_sub(MANDATORY_REFRESH_THRESHOLD_SECS)
+                }
+            };
+            if is_fresh {
+                return Ok(creds.access_token);
+            }
+        }
+
+        // Serialize concurrent refresh attempts across spawned child tasks sharing one client.
+        let _guard = self.refresh_lock.lock().await;
+
+        // Re-read after acquiring the lock: a sibling task may have just refreshed the token.
         let creds = read_credentials_file(&self.credentials_path)?;
         let now = unix_now_secs()?;
-
         let is_fresh = match creds.expires_at {
             None => true,
             Some(expires_at) => now < expires_at.saturating_sub(MANDATORY_REFRESH_THRESHOLD_SECS),
         };
-
         if !force_refresh && is_fresh {
             return Ok(creds.access_token);
         }
@@ -349,7 +373,11 @@ impl AnthropicClient {
                 self.credentials_path.display()
             )));
         };
-        let Some(refresh_token) = creds.refresh_token.as_deref().filter(|s| !s.trim().is_empty()) else {
+        let Some(refresh_token) = creds
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
             return Err(RuntimeError::Auth(format!(
                 "OAuth token at '{}' has expired and has no refresh_token; run `ant auth login` again",
                 self.credentials_path.display()
@@ -439,10 +467,10 @@ impl LlmClient for AnthropicClient {
             let mut resp = self.send_messages_request(&body, &token).await?;
 
             // Retry once with a forced refresh on 401 when refresh is configured.
+            // Propagate any refresh Auth error so the user gets an actionable message.
             if resp.status().as_u16() == 401 && self.client_id.is_some() {
-                if let Ok(fresh_token) = self.resolve_access_token(true).await {
-                    resp = self.send_messages_request(&body, &fresh_token).await?;
-                }
+                let fresh_token = self.resolve_access_token(true).await?;
+                resp = self.send_messages_request(&body, &fresh_token).await?;
             }
 
             let status = resp.status();
@@ -578,8 +606,9 @@ fn write_credentials_file_atomic(
     fs::create_dir_all(parent)?;
 
     let serialized = serde_json::to_vec_pretty(creds)?;
+    let seq = CRED_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{seq}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("credentials"),
@@ -587,10 +616,9 @@ fn write_credentials_file_atomic(
     );
     let tmp_path = parent.join(tmp_name);
 
-    {
+    let write_res = (|| -> Result<(), RuntimeError> {
         let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&tmp_path)?;
         #[cfg(unix)]
@@ -600,9 +628,18 @@ fn write_credentials_file_atomic(
         }
         file.write_all(&serialized)?;
         file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 

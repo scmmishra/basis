@@ -230,6 +230,14 @@ impl OverlayManager {
             });
         }
 
+        if normal_components[0] == ".basis" {
+            return Err(HostError::PathEscape {
+                path: rel_path.to_owned(),
+                reason: "direct access to '.basis' kernel metadata directory is forbidden"
+                    .to_owned(),
+            });
+        }
+
         // Walk component by component, validating every existing prefix (including symlinks).
         let mut probe = canon_root.clone();
         let mut canonical_prefix = canon_root.clone();
@@ -326,8 +334,11 @@ impl OverlayManager {
         }
     }
 
-    /// Snapshots `timeline`'s workspace overlay into a CoW/copy backup directory before
-    /// executing a Luau turn so partial writes can be rolled back on unhandled errors.
+    /// Snapshots `timeline`'s workspace overlay into a backup directory before executing
+    /// a Luau turn so partial writes can be rolled back on unhandled errors.
+    ///
+    /// Skips heavy/kernel-managed directories (`.basis`, `.git`, `target`, `node_modules`)
+    /// and uses CoW cloning per top-level entry when supported.
     pub fn snapshot_overlay(&self, timeline: &str) -> Result<OverlaySnapshot, HostError> {
         let overlay_dir = self.overlay_dir(timeline)?.to_path_buf();
         let snapshots_root = self.overlays_root.join(".snapshots");
@@ -339,15 +350,17 @@ impl OverlayManager {
             fs::remove_dir_all(&backup_dir)?;
         }
 
-        copy_dir_recursive(&overlay_dir, &backup_dir, Some(&self.overlays_root))?;
+        snapshot_dir_entries(&overlay_dir, &backup_dir, &self.overlays_root)?;
         Ok(OverlaySnapshot {
             timeline: timeline.to_owned(),
             backup_dir,
         })
     }
 
-    /// Rolls back `snapshot.timeline`'s workspace overlay to its exact pre-turn state
-    /// (preserving `.basis/` metadata) and removes the temporary snapshot directory.
+    /// Non-destructively rolls back `snapshot.timeline`'s workspace overlay to its
+    /// pre-turn state (restoring saved files first, then pruning only entries created
+    /// during the failed turn, while never touching `.basis`, `.git`, `target`, or
+    /// `node_modules`).
     pub fn rollback_overlay(&self, snapshot: OverlaySnapshot) -> Result<(), HostError> {
         let overlay_dir = self.overlay_dir(&snapshot.timeline)?.to_path_buf();
         if !snapshot.backup_dir.exists() {
@@ -357,23 +370,13 @@ impl OverlayManager {
             )));
         }
 
-        // Clear current overlay entries (except `.basis` and `overlays_root`).
-        for entry in fs::read_dir(&overlay_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_name() == ".basis" || path == self.overlays_root {
-                continue;
-            }
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_dir() {
-                fs::remove_dir_all(&path)?;
-            } else {
-                fs::remove_file(&path)?;
-            }
-        }
+        // 1. Restore every file/dir from snapshot first so an interrupted rollback
+        //    never leaves untouched workspace files deleted.
+        restore_dir_from_snapshot(&snapshot.backup_dir, &overlay_dir, &self.overlays_root)?;
 
-        // Restore pre-turn snapshot contents cleanly.
-        copy_dir_recursive(&snapshot.backup_dir, &overlay_dir, Some(&self.overlays_root))?;
+        // 2. Prune only entries created during the failed turn (absent from snapshot).
+        prune_entries_not_in_snapshot(&overlay_dir, &snapshot.backup_dir, &self.overlays_root)?;
+
         let _ = fs::remove_dir_all(&snapshot.backup_dir);
         Ok(())
     }
@@ -580,6 +583,144 @@ fn try_linux_reflink_cp(src: &Path, dst: &Path) -> bool {
         .arg(dst)
         .status()
         .is_ok_and(|status| status.success())
+}
+
+const SNAPSHOT_SKIP_NAMES: &[&str] = &[".basis", ".git", "target", "node_modules"];
+
+fn should_skip_snapshot_entry(name: &std::ffi::OsStr, path: &Path, overlays_root: &Path) -> bool {
+    if path == overlays_root {
+        return true;
+    }
+    name.to_str()
+        .is_some_and(|s| SNAPSHOT_SKIP_NAMES.contains(&s))
+}
+
+fn snapshot_dir_entries(
+    src: &Path,
+    dst: &Path,
+    overlays_root: &Path,
+) -> Result<(), HostError> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        if should_skip_snapshot_entry(&name, &src_path, overlays_root) {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        } else if ft.is_dir() {
+            // Try O(1) CoW per top-level directory entry when `dst_path` is not inside `src_path`.
+            if !dst_path.starts_with(&src_path) {
+                let _ = clone_tree_cow(&src_path, &dst_path, overlays_root)?;
+            } else {
+                copy_dir_recursive(&src_path, &dst_path, Some(overlays_root))?;
+            }
+        } else if ft.is_file() {
+            #[cfg(target_os = "macos")]
+            {
+                if !try_macos_clonefile(&src_path, &dst_path) {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_dir_from_snapshot(
+    backup_dir: &Path,
+    overlay_dir: &Path,
+    overlays_root: &Path,
+) -> Result<(), HostError> {
+    fs::create_dir_all(overlay_dir)?;
+    for entry in fs::read_dir(backup_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_path = entry.path();
+        let dst_path = overlay_dir.join(&name);
+        if should_skip_snapshot_entry(&name, &dst_path, overlays_root) {
+            continue;
+        }
+        let src_meta = fs::symlink_metadata(&src_path)?;
+        let src_ft = src_meta.file_type();
+
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst_path) {
+            let dst_ft = dst_meta.file_type();
+            // If file type changed (e.g. file replaced by dir or symlink), remove mismatched dest first.
+            if dst_ft.is_dir() != src_ft.is_dir() || dst_ft.is_symlink() != src_ft.is_symlink() {
+                if dst_ft.is_dir() {
+                    fs::remove_dir_all(&dst_path)?;
+                } else {
+                    fs::remove_file(&dst_path)?;
+                }
+            }
+        }
+
+        if src_ft.is_symlink() {
+            if dst_path.symlink_metadata().is_ok() {
+                fs::remove_file(&dst_path)?;
+            }
+            #[cfg(unix)]
+            {
+                let target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        } else if src_ft.is_dir() {
+            restore_dir_from_snapshot(&src_path, &dst_path, overlays_root)?;
+        } else if src_ft.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_entries_not_in_snapshot(
+    overlay_dir: &Path,
+    backup_dir: &Path,
+    overlays_root: &Path,
+) -> Result<(), HostError> {
+    for entry in fs::read_dir(overlay_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let overlay_path = entry.path();
+        if should_skip_snapshot_entry(&name, &overlay_path, overlays_root) {
+            continue;
+        }
+        let backup_path = backup_dir.join(&name);
+        let meta = fs::symlink_metadata(&overlay_path)?;
+        let ft = meta.file_type();
+        if backup_path.symlink_metadata().is_err() {
+            if ft.is_dir() {
+                fs::remove_dir_all(&overlay_path)?;
+            } else {
+                fs::remove_file(&overlay_path)?;
+            }
+        } else if ft.is_dir() && backup_path.is_dir() {
+            prune_entries_not_in_snapshot(&overlay_path, &backup_path, overlays_root)?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_dir_recursive(

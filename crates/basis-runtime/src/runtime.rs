@@ -12,7 +12,7 @@ use basis_host::{
     apply_file_mutations, BasisConfig, FileFingerprint, HostActionDriver, HostOracleRunner,
     McpManager, OverlayManager, PatchMergeReport, ShellSandboxMode,
 };
-use basis_store::{BasisStore, BlobStore};
+use basis_store::{BasisStore, BlobStore, QueryFilter};
 use basis_vm::{
     BasisVm, HostCallbacks, SpawnHandle, SpawnHandler, SpawnRequest, SyscallRecord, TurnOutcome,
     VmConfig, VmError,
@@ -110,10 +110,16 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
     ) -> Result<Self, RuntimeError> {
         let store = BasisStore::open_with_root(&runtime_cfg.store_root, root_timeline)?;
         let overlays_root = runtime_cfg.store_root.join("overlays");
-        let mut overlays = OverlayManager::new(overlays_root, &runtime_cfg.workspace_root)?;
+        let mut overlays = OverlayManager::new(&overlays_root, &runtime_cfg.workspace_root)?;
         let active_name = store.active_timeline().name().to_owned();
         if active_name != "main" {
-            overlays.register_timeline(&active_name, &runtime_cfg.workspace_root)?;
+            let candidate = overlays_root.join(&active_name);
+            let target_dir = if candidate.is_dir() {
+                candidate
+            } else {
+                runtime_cfg.workspace_root.clone()
+            };
+            overlays.register_timeline(&active_name, target_dir)?;
         }
         let budget = *store.active_timeline().budget();
         let audit_log = AuditLog::new(runtime_cfg.store_root.join("audit.jsonl"));
@@ -203,7 +209,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             })?;
             let _ = mgr.fork_overlay(&parent_name, child_timeline.name())?;
         }
-        self.store.checkout(child_timeline.name())?;
+        self.store.checkout_ephemeral(child_timeline.name())?;
         {
             let mut active = self.active_timeline.lock().map_err(|_| {
                 RuntimeError::Config("active timeline mutex poisoned".to_owned())
@@ -227,15 +233,16 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         Ok(mgr.merge_overlay_patch(child_timeline, &target)?)
     }
 
-    /// Inspects all currently pinned file-backed `Observed` cells (`file:<path>`) against
-    /// the active workspace overlay using `stat` (`mtime` + `size`) with BLAKE3 fallback.
+    /// Inspects all file-backed `Observed` cells (`file:<path>`) on the active timeline
+    /// against the active workspace overlay using `stat` (`mtime` + `size`) with BLAKE3 fallback.
     ///
-    /// Any out-of-band external disk edit or deletion fires `BasisStore::update_observed` /
-    /// `BasisStore::invalidate`, cascading `Stale` to downstream dependents and surfacing
-    /// affected cells in the next Viewport's Dynamic Turn State.
+    /// Any out-of-band external disk edit, deletion, or unresolvable path (e.g. dangling
+    /// symlink / `ENOTDIR`) fires `BasisStore::update_observed` / `BasisStore::invalidate`,
+    /// cascading `Stale` to downstream dependents and surfacing affected cells in the next
+    /// Viewport's Dynamic Turn State.
     pub fn check_external_disk_mutations(&mut self) -> Result<Vec<CellId>, RuntimeError> {
         let active_name = self.store.active_timeline().name().to_owned();
-        let pinned_cells = self.viewport.resolved_pinned_cells(&self.store)?;
+        let file_cells = self.store.query(&QueryFilter::key_prefix("file:"))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -244,7 +251,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let mut cascaded_ids = Vec::new();
         let mut seen: BTreeSet<CellId> = self.recent_observed_or_stale.iter().copied().collect();
 
-        for cell in pinned_cells {
+        for cell in file_cells {
             if cell.provenance() != Provenance::Observed {
                 continue;
             }
@@ -255,24 +262,29 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 continue;
             };
 
-            let stat_opt = {
+            let stat_res = {
                 let mgr = self.overlays.lock().map_err(|_| {
                     RuntimeError::Config("overlay manager mutex poisoned".to_owned())
                 })?;
-                mgr.stat_file(&active_name, rel_path)?
+                mgr.stat_file(&active_name, rel_path)
             };
 
-            let Some(fp) = stat_opt else {
-                // File was deleted externally on disk -> invalidate Observed cell + dependents.
-                self.file_fingerprints.remove(&cell.id());
-                let invalidated = self.store.invalidate(cell.id())?;
-                for cid in invalidated {
-                    if seen.insert(cid) {
-                        self.recent_observed_or_stale.push(cid);
+            let fp = match stat_res {
+                Ok(Some(fp)) => fp,
+                Ok(None) | Err(_) => {
+                    // Deleted externally, replaced with dangling/escaping symlink, or parent
+                    // replaced with a file -> invalidate Observed cell + cascade Stale instead
+                    // of bricking subsequent turns.
+                    self.file_fingerprints.remove(&cell.id());
+                    let invalidated = self.store.invalidate(cell.id())?;
+                    for cid in invalidated {
+                        if seen.insert(cid) {
+                            self.recent_observed_or_stale.push(cid);
+                        }
+                        cascaded_ids.push(cid);
                     }
-                    cascaded_ids.push(cid);
+                    continue;
                 }
-                continue;
             };
 
             // Fast path: unchanged mtime+size strictly older than current second skips BLAKE3.
@@ -284,14 +296,25 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 continue;
             }
 
-            let disk_bytes_opt = {
+            let read_res = {
                 let mgr = self.overlays.lock().map_err(|_| {
                     RuntimeError::Config("overlay manager mutex poisoned".to_owned())
                 })?;
-                mgr.read_file_bytes(&active_name, rel_path)?
+                mgr.read_file_bytes(&active_name, rel_path)
             };
-            let Some(disk_bytes) = disk_bytes_opt else {
-                continue;
+            let disk_bytes = match read_res {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(_) => {
+                    self.file_fingerprints.remove(&cell.id());
+                    let invalidated = self.store.invalidate(cell.id())?;
+                    for cid in invalidated {
+                        if seen.insert(cid) {
+                            self.recent_observed_or_stale.push(cid);
+                        }
+                        cascaded_ids.push(cid);
+                    }
+                    continue;
+                }
             };
 
             let actual_hash = Hash::of(&disk_bytes);
@@ -391,6 +414,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             wall_secs,
             turns: 1,
         })?;
+        self.store.set_active_budget(self.budget)?;
 
         let script = match extract_luau_block(&response.raw_text) {
             Ok(script) => script,
@@ -481,13 +505,19 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
         let before_snapshot = self.store.active_snapshot().clone();
 
-        // Snapshot active workspace overlay before eval_turn so any unhandled Luau error
-        // cleanly rolls back partial filesystem writes.
-        let overlay_snapshot = {
+        // Snapshot active workspace overlay before eval_turn only when the active timeline
+        // can mutate files (skipping unnecessary snapshots in readonly sessions).
+        let can_mutate_workspace = {
+            let caps = self.store.active_timeline().capabilities();
+            caps.act_verbs.iter().any(|v| v != "read_file")
+        };
+        let overlay_snapshot = if can_mutate_workspace {
             let mgr = self.overlays.lock().map_err(|_| {
                 RuntimeError::Config("overlay manager mutex poisoned".to_owned())
             })?;
-            mgr.snapshot_overlay(&active_name)?
+            Some(mgr.snapshot_overlay(&active_name)?)
+        } else {
+            None
         };
 
         let mut action_driver = HostActionDriver::with_mcp(
@@ -535,12 +565,15 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             .eval_turn_with_trace(&script, &mut self.store, &mut host);
         spawner.release_unawaited_reservations();
         self.budget = spawner.parent_budget;
+        let _ = self.store.set_active_budget(self.budget);
         let mutations = action_driver.drain_mutations();
 
         match eval_res {
             Ok(turn_outcome) => {
-                if let Ok(mgr) = self.overlays.lock() {
-                    mgr.discard_snapshot(overlay_snapshot);
+                if let Some(snapshot) = overlay_snapshot {
+                    if let Ok(mgr) = self.overlays.lock() {
+                        mgr.discard_snapshot(snapshot);
+                    }
                 }
                 if !mutations.is_empty() {
                     let _ = apply_file_mutations(&mut self.store, &mutations)?;
@@ -557,11 +590,11 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             Err((VmError::ApprovalRequired { action, args }, syscalls)) => {
                 // Roll back any partial writes performed prior to the approval-gated action
                 // so replay after human approval is idempotent.
-                {
+                if let Some(snapshot) = overlay_snapshot {
                     let mgr = self.overlays.lock().map_err(|_| {
                         RuntimeError::Config("overlay manager mutex poisoned".to_owned())
                     })?;
-                    mgr.rollback_overlay(overlay_snapshot)?;
+                    mgr.rollback_overlay(snapshot)?;
                 }
                 self.pending_approval = Some(PendingApproval {
                     action: action.clone(),
@@ -591,11 +624,11 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             Err((vm_err, syscalls)) => {
                 // Partial Luau Turn Recovery: roll back partial filesystem writes and inject
                 // an ephemeral last_turn_error containing both the error line and syscall trace.
-                {
+                if let Some(snapshot) = overlay_snapshot {
                     let mgr = self.overlays.lock().map_err(|_| {
                         RuntimeError::Config("overlay manager mutex poisoned".to_owned())
                     })?;
-                    mgr.rollback_overlay(overlay_snapshot)?;
+                    mgr.rollback_overlay(snapshot)?;
                 }
                 let trace_str = format_syscall_trace(&syscalls);
                 let err_msg = format!(
@@ -809,11 +842,19 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
         let mut child_request = request.clone();
         child_request.capabilities.strip_mutating_git();
 
+        let is_currently_pending = self
+            .pending_children
+            .values()
+            .any(|p| p.request.name == child_request.name);
         let overlay_dir = {
             let mut mgr = self.overlays.lock().map_err(|_| VmError::HostError {
                 syscall: "spawn".to_owned(),
                 detail: "overlay manager mutex poisoned".to_owned(),
             })?;
+            // Reclaim stale completed overlay with the same name so child names can be reused across turns.
+            if !is_currently_pending && mgr.overlay_dir(&child_request.name).is_ok() {
+                let _ = mgr.remove_overlay(&child_request.name);
+            }
             match mgr.fork_overlay(&self.parent_timeline, &child_request.name) {
                 Ok((dir, _)) => dir,
                 Err(e) => {

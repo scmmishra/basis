@@ -749,6 +749,8 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), HostError> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
+    let existing_perms = fs::metadata(dest).ok().map(|m| m.permissions());
+
     let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = dest
@@ -762,6 +764,9 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), HostError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms)?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
