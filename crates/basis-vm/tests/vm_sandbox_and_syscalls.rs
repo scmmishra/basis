@@ -977,3 +977,85 @@ fn fresh_observations_and_turn_signals_tracking() {
     );
     assert_eq!(trace.syscalls.len(), 2);
 }
+
+#[test]
+fn spawn_accepts_array_and_partial_capabilities_while_enforcing_attenuation_and_formats_query_detail()
+{
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file", "shell"], &["cargo_test"]);
+    let vm = BasisVm::default();
+
+    let mut actions = MockActionHandler::new();
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = MockSpawnHandler::new();
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    let outcome = vm
+        .eval_turn(
+            r#"
+            local c = put("plan:build", "v1")
+            query({ pin = { "plan:build" }, ephemeral = true })
+            query({ unpin = { "plan:build" } })
+            query({ capabilities = "read_file" })
+
+            -- Array shorthand narrows act_verbs while inheriting attenuated defaults.
+            spawn({ name = "arr-child", prompt = "read only", capabilities = { "read_file" } })
+            -- Partial table overrides only provided fields.
+            spawn({ name = "partial-child", prompt = "scoped", capabilities = { act_verbs = { "read_file" }, max_fork_depth = 1 } })
+            "#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap();
+
+    // Attenuation still strictly blocks privilege escalation via array shorthand.
+    let err = vm
+        .eval_turn(
+            r#"spawn({ name = "escalate", prompt = "bad", capabilities = { "write_file" } })"#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::Core(basis_core::CoreError::CapabilityEscalation { .. })),
+        "expected CapabilityEscalation for write_file, got {err:?}"
+    );
+
+    // Unknown capability table fields fail loudly with InvalidArgument.
+    let bad_key = vm
+        .eval_turn(
+            r#"spawn({ name = "bad-key", prompt = "bad", capabilities = { verbs = { "read_file" } } })"#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(matches!(bad_key, VmError::InvalidArgument { .. }));
+
+    assert_eq!(spawner.requests.len(), 2);
+    assert_eq!(spawner.requests[0].capabilities.act_verbs, set(&["read_file"]));
+    assert_eq!(spawner.requests[0].capabilities.fs_globs, set(&["src/**"]));
+    assert_eq!(spawner.requests[0].capabilities.max_fork_depth, 3);
+
+    assert_eq!(spawner.requests[1].capabilities.act_verbs, set(&["read_file"]));
+    assert_eq!(spawner.requests[1].capabilities.max_fork_depth, 1);
+
+    // Readable query syscall details (no longer opaque `query(filter)`).
+    let query_details: Vec<&str> = outcome
+        .syscalls
+        .iter()
+        .filter(|s| s.name == "query")
+        .map(|s| s.detail.as_str())
+        .collect();
+    assert_eq!(
+        query_details,
+        vec![
+            "pin=[plan:build] (ephemeral)",
+            "unpin=[plan:build]",
+            "caps=read_file",
+        ]
+    );
+}

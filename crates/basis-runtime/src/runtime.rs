@@ -1035,6 +1035,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             overlays: Arc::clone(&self.overlays),
             sandbox_mode: self.sandbox_mode,
             vm_config: self.vm.config(),
+            parent_event_tx: self.event_tx.clone(),
             pending_children: BTreeMap::new(),
             next_handle_seq: 0,
         };
@@ -1412,6 +1413,7 @@ struct RuntimeSpawner<L: LlmClient + 'static> {
     overlays: Arc<Mutex<OverlayManager>>,
     sandbox_mode: ShellSandboxMode,
     vm_config: VmConfig,
+    parent_event_tx: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
     pending_children: BTreeMap<String, PendingChild>,
     next_handle_seq: u64,
 }
@@ -1503,6 +1505,8 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
         let sandbox_mode = self.sandbox_mode;
         let llm = Arc::clone(&self.llm);
         let parent_blobs = self.parent_blobs.clone();
+        let parent_event_tx = self.parent_event_tx.clone();
+        let approval_gate = Arc::new(tokio::sync::Mutex::new(()));
 
         let reservations: Vec<BudgetReservation> = batch.iter().map(|p| p.reservation).collect();
         let batch_len = reservations.len();
@@ -1529,6 +1533,8 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                         };
                         let child_llm = Arc::clone(&llm);
                         let child_blobs = parent_blobs.clone();
+                        let child_event_tx = parent_event_tx.clone();
+                        let child_approval_gate = Arc::clone(&approval_gate);
                         let child_budget = pending.reservation.child_budget();
                         let child_name = pending.request.name;
                         let child_caps = pending.request.capabilities;
@@ -1556,6 +1562,8 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                                 prompt,
                                 max_turns,
                                 &child_blobs,
+                                child_event_tx,
+                                child_approval_gate,
                             )
                             .await;
                             (idx, outcome)
@@ -1631,6 +1639,7 @@ struct ChildRunOutcome {
     spent: BudgetSpend,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_child_loop_async<L: LlmClient + 'static>(
     child_cfg: RuntimeConfig,
     child_timeline: Timeline,
@@ -1638,7 +1647,10 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
     prompt: Option<String>,
     max_turns: usize,
     parent_blobs: &BlobStore,
+    parent_event_tx: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
+    approval_gate: Arc<tokio::sync::Mutex<()>>,
 ) -> ChildRunOutcome {
+    let child_name = child_timeline.name().to_owned();
     let mut child_rt = match BasisRuntime::open(child_cfg, child_timeline, llm) {
         Ok(rt) => rt,
         Err(e) => {
@@ -1664,28 +1676,84 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
 
     let mut recovered_reply = false;
     let mut outcome_res: Result<StepOutcome, RuntimeError> = Err(RuntimeError::Config(format!(
-        "child timeline exceeded max_turns ({max_turns}) without done()"
+        "child timeline '{child_name}' exceeded max_turns ({max_turns}) without done()"
     )));
-    for _ in 0..max_turns {
-        match child_rt.step_turn().await {
-            Ok(StepOutcome::Continue { .. }) => continue,
-            Ok(StepOutcome::Reply { .. })
-                if !recovered_reply && child_rt.budget().remaining_turns() > 0 =>
-            {
-                recovered_reply = true;
-                child_rt.last_turn_error = Some(
-                    "Headless subagent cannot pause on reply(); return your final answer via done(summary)."
-                        .to_owned(),
-                );
-                continue;
-            }
-            Ok(other) => {
-                outcome_res = Ok(other);
-                break;
-            }
+    'turns: for _ in 0..max_turns {
+        let mut step = match child_rt.step_turn().await {
+            Ok(o) => o,
             Err(err) => {
                 outcome_res = Err(err);
                 break;
+            }
+        };
+
+        // Resolve human-gated actions inline via parent's event stream when attached
+        // (serialized across parallel children so TUI prompts never collide).
+        loop {
+            match step {
+                StepOutcome::ApprovalRequired { action, args, .. } => {
+                    let Some(ref tx) = parent_event_tx else {
+                        outcome_res = Err(RuntimeError::Config(format!(
+                            "child timeline '{child_name}' requires human approval for action '{action}' (headless subagents cannot prompt interactively)"
+                        )));
+                        break 'turns;
+                    };
+                    let _guard = approval_gate.lock().await;
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if tx
+                        .send(RuntimeEvent::ApprovalRequested {
+                            action: format!("[child:{child_name}] {action}"),
+                            args,
+                            reply_tx,
+                        })
+                        .is_err()
+                    {
+                        outcome_res = Err(RuntimeError::Config(format!(
+                            "child timeline '{child_name}' requires human approval for action '{action}', but approval channel closed"
+                        )));
+                        break 'turns;
+                    }
+                    match reply_rx.await {
+                        Ok(true) => match child_rt.approve_pending_action() {
+                            Ok(next) => {
+                                step = next;
+                                continue;
+                            }
+                            Err(err) => {
+                                outcome_res = Err(err);
+                                break 'turns;
+                            }
+                        },
+                        Ok(false) => {
+                            if let Err(err) = child_rt.reject_pending_action("denied by user") {
+                                outcome_res = Err(err);
+                                break 'turns;
+                            }
+                            continue 'turns;
+                        }
+                        Err(_) => {
+                            outcome_res = Err(RuntimeError::Config(format!(
+                                "child timeline '{child_name}' approval prompt for action '{action}' was cancelled"
+                            )));
+                            break 'turns;
+                        }
+                    }
+                }
+                StepOutcome::Continue { .. } => continue 'turns,
+                StepOutcome::Reply { .. }
+                    if !recovered_reply && child_rt.budget().remaining_turns() > 0 =>
+                {
+                    recovered_reply = true;
+                    child_rt.last_turn_error = Some(
+                        "Headless subagent cannot pause on reply(); return your final answer via done(summary)."
+                            .to_owned(),
+                    );
+                    continue 'turns;
+                }
+                other => {
+                    outcome_res = Ok(other);
+                    break 'turns;
+                }
             }
         }
     }
@@ -1723,9 +1791,21 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
                 spent,
             }
         }
-        other => ChildRunOutcome {
+        StepOutcome::Reply { .. } => ChildRunOutcome {
             result: Err(RuntimeError::Config(format!(
-                "child timeline ended without done(): {other:?}"
+                "child timeline '{child_name}' ended on reply() instead of done(summary)"
+            ))),
+            spent,
+        },
+        StepOutcome::ApprovalRequired { action, .. } => ChildRunOutcome {
+            result: Err(RuntimeError::Config(format!(
+                "child timeline '{child_name}' requires human approval for action '{action}'"
+            ))),
+            spent,
+        },
+        StepOutcome::Continue { .. } => ChildRunOutcome {
+            result: Err(RuntimeError::Config(format!(
+                "child timeline '{child_name}' ended without calling done(summary)"
             ))),
             spent,
         },

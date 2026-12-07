@@ -21,7 +21,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
    - End with `reply(text)` to answer the user and pause for input (prefer `reply()` in interactive sessions).
    - End with `done(summary)` to finish a subagent or terminate the session.
    - Emit neither to take another autonomous turn (`Continue`).
-6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
+6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. In sandboxed `shell`, write scratch files under `$TMPDIR` (never `/tmp`). If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
 
 ## Guest Luau Syscall API
 - `Cell`: `{ id, key, provenance, value, depends_on, receipt }` (`provenance`: `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
@@ -37,7 +37,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
   - Discover configured/MCP actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
-- `spawn({ name, prompt [, capabilities, budget, model] }) -> Handle` | `await_all(h1, ...) -> Cell...`
+- `spawn({ name, prompt [, capabilities, budget, model] }) -> Handle` (`capabilities`: omit to inherit attenuated parent, `{ "read_file", ... }` for `act_verbs`, or partial `{ fs_globs, act_verbs, oracles, network_hosts, max_fork_depth }`) | `await_all(h1, ...) -> Cell...`
 - `require("skills.<name>")` (read-only skills in `.basis/skills/`)
 - `reply(text)` | `done(summary)`"#;
 

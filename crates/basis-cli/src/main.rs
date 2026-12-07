@@ -464,27 +464,39 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
     }
 
     if store_dir.join("meta.redb").is_file() {
-        let mut store = BasisStore::open(&store_dir)
-            .map_err(|e| format!("failed to open .basis/ store: {e}"))?;
-        if let Some(last_timeline) = entries.last().map(|e| e.timeline.as_str()) {
-            let _ = store.checkout_ephemeral(last_timeline);
-        }
-        let cells = store
-            .query(&QueryFilter::all())
-            .map_err(|e| format!("failed to query cells: {e}"))?;
-        println!(
-            "\n=== Active Timeline '{}' Cells ({}) ===",
-            store.active_timeline().name(),
-            cells.len()
-        );
-        for cell in cells {
-            println!(
-                "  [{} | {} | key={}] deps={}",
-                &cell.id().to_string()[..12],
-                cell.provenance(),
-                cell.key().unwrap_or("<anonymous>"),
-                cell.depends_on().len()
-            );
+        match BasisStore::open(&store_dir) {
+            Ok(mut store) => {
+                if let Some(last_timeline) = entries.last().map(|e| e.timeline.as_str()) {
+                    let _ = store.checkout_ephemeral(last_timeline);
+                }
+                let cells = store
+                    .query(&QueryFilter::all())
+                    .map_err(|e| format!("failed to query cells: {e}"))?;
+                println!(
+                    "\n=== Active Timeline '{}' Cells ({}) ===",
+                    store.active_timeline().name(),
+                    cells.len()
+                );
+                for cell in cells {
+                    println!(
+                        "  [{} | {} | key={}] deps={}",
+                        &cell.id().to_string()[..12],
+                        cell.provenance(),
+                        cell.key().unwrap_or("<anonymous>"),
+                        cell.depends_on().len()
+                    );
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("Database already open") || msg.contains("Cannot acquire lock") {
+                    println!(
+                        "\n(Note: .basis/meta.redb is locked by an active Basis session; showing audit trail only.)"
+                    );
+                } else {
+                    return Err(format!("failed to open .basis/ store: {err}"));
+                }
+            }
         }
     }
 

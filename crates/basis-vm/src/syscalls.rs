@@ -458,8 +458,16 @@ fn syscall_query(
     c: &mut TurnContext<'_, '_>,
     filter_opt: Option<Table>,
 ) -> Result<Table, VmError> {
-    c.record_syscall("query", "filter");
-    let parsed = parse_query_table(filter_opt)?;
+    let parsed = match parse_query_table(filter_opt) {
+        Ok(p) => {
+            c.record_syscall("query", format_query_syscall_detail(&p));
+            p
+        }
+        Err(err) => {
+            c.record_syscall("query", "invalid");
+            return Err(err);
+        }
+    };
 
     if let Some(cap_pattern) = parsed.capabilities {
         let active_caps = c.store.active_timeline().capabilities().clone();
@@ -780,19 +788,12 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
     c.record_syscall("spawn", &name);
 
     let parent = c.store.active_timeline();
-    let req_caps = match opts.get::<Value>("capabilities").map_err(map_lua_err)? {
-        Value::Nil => {
-            let mut inherited = parent.capabilities().without_mutating_git();
-            inherited.max_fork_depth = inherited.max_fork_depth.saturating_sub(1);
-            inherited
-        }
-        v => lua
-            .from_value::<CapabilitySet>(v)
-            .map_err(|e| VmError::InvalidArgument {
-                syscall: "spawn".to_owned(),
-                detail: format!("invalid 'capabilities': {e}"),
-            })?,
-    };
+    let mut inherited = parent.capabilities().without_mutating_git();
+    inherited.max_fork_depth = inherited.max_fork_depth.saturating_sub(1);
+    let req_caps = parse_spawn_capabilities(
+        opts.get::<Value>("capabilities").map_err(map_lua_err)?,
+        &inherited,
+    )?;
 
     let explicit_budget = match opts.get::<Value>("budget").map_err(map_lua_err)? {
         Value::Nil => None,
@@ -1029,6 +1030,175 @@ fn enter_syscall<'a, 'ctx, 'h>(
         }));
     }
     Ok(guard)
+}
+
+fn format_query_syscall_detail(parsed: &ParsedQuery) -> String {
+    if let Some(ref cap) = parsed.capabilities {
+        return format!("caps={cap}");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    match &parsed.pin_mode {
+        PinMode::ExplicitRefs(refs) => {
+            let suffix = if parsed.ephemeral { " (ephemeral)" } else { "" };
+            parts.push(format!("pin=[{}]{suffix}", refs.join(", ")));
+        }
+        PinMode::PinMatched => {
+            if parsed.ephemeral {
+                parts.push("pin=matched (ephemeral)".to_owned());
+            } else {
+                parts.push("pin=matched".to_owned());
+            }
+        }
+        PinMode::None => {}
+    }
+    if !parsed.unpin_refs.is_empty() {
+        parts.push(format!("unpin=[{}]", parsed.unpin_refs.join(", ")));
+    }
+    if let Some(ref prefix) = parsed.filter.key_prefix {
+        parts.push(format!("prefix={prefix}"));
+    }
+    if let Some(prov) = parsed.filter.provenance {
+        parts.push(format!("prov={prov}"));
+    }
+    if parsed.filter.stale_frontier {
+        parts.push("stale_frontier".to_owned());
+    }
+    if let Some(ref text) = parsed.filter.text_contains {
+        parts.push(format!("text={text}"));
+    }
+    if parsed.filter.ancestors_of.is_some() {
+        parts.push("ancestors".to_owned());
+    }
+    if parsed.filter.descendants_of.is_some() {
+        parts.push("descendants".to_owned());
+    }
+    if parts.is_empty() {
+        return "all".to_owned();
+    }
+    let joined = parts.join(" ");
+    let truncated: String = joined.chars().take(64).collect();
+    if joined.chars().count() > 64 {
+        format!("{truncated}…")
+    } else {
+        joined
+    }
+}
+
+const KNOWN_CAPABILITY_KEYS: &[&str] = &[
+    "fs_globs",
+    "act_verbs",
+    "oracles",
+    "network_hosts",
+    "max_fork_depth",
+];
+
+fn parse_spawn_capabilities(
+    val: Value,
+    inherited: &CapabilitySet,
+) -> Result<CapabilitySet, VmError> {
+    match val {
+        Value::Nil => Ok(inherited.clone()),
+        Value::Table(tbl) => {
+            let mut has_int_key = false;
+            let mut has_non_int_key = false;
+            for pair in tbl.pairs::<Value, Value>() {
+                let (k, _) = pair.map_err(map_lua_err)?;
+                if matches!(k, Value::Integer(_)) {
+                    has_int_key = true;
+                } else {
+                    has_non_int_key = true;
+                }
+            }
+
+            if !has_int_key && !has_non_int_key {
+                return Ok(inherited.clone());
+            }
+
+            // Ergonomic Luau array shorthand: `capabilities = { "read_file", "shell" }`
+            // narrows `act_verbs` while inheriting attenuated defaults for other dimensions.
+            if has_int_key && !has_non_int_key {
+                let mut act_verbs = BTreeSet::new();
+                for entry in tbl.sequence_values::<Value>() {
+                    let v = entry.map_err(map_lua_err)?;
+                    match v {
+                        Value::String(s) => {
+                            let verb = s.to_str().map(|st| st.to_owned()).map_err(|e| {
+                                VmError::InvalidArgument {
+                                    syscall: "spawn".to_owned(),
+                                    detail: format!(
+                                        "invalid UTF-8 verb in 'capabilities' array: {e}"
+                                    ),
+                                }
+                            })?;
+                            act_verbs.insert(verb);
+                        }
+                        other => {
+                            return Err(VmError::InvalidArgument {
+                                syscall: "spawn".to_owned(),
+                                detail: format!(
+                                    "'capabilities' array entries must be act verb strings, got {}",
+                                    other.type_name()
+                                ),
+                            });
+                        }
+                    }
+                }
+                let mut caps = inherited.clone();
+                caps.act_verbs = act_verbs;
+                return Ok(caps);
+            }
+
+            // Full or partial CapabilitySet table: validate keys and inherit omitted fields.
+            validate_known_table_keys("spawn.capabilities", &tbl, KNOWN_CAPABILITY_KEYS)?;
+            let mut caps = inherited.clone();
+            if let Some(globs) = extract_optional_string_list("spawn", Some(&tbl), "fs_globs")? {
+                caps.fs_globs = globs.into_iter().collect();
+            }
+            if let Some(verbs) = extract_optional_string_list("spawn", Some(&tbl), "act_verbs")? {
+                caps.act_verbs = verbs.into_iter().collect();
+            }
+            if let Some(oracles) = extract_optional_string_list("spawn", Some(&tbl), "oracles")? {
+                caps.oracles = oracles.into_iter().collect();
+            }
+            if let Some(hosts) =
+                extract_optional_string_list("spawn", Some(&tbl), "network_hosts")?
+            {
+                caps.network_hosts = hosts.into_iter().collect();
+            }
+            match tbl.get::<Value>("max_fork_depth").map_err(map_lua_err)? {
+                Value::Nil => {}
+                Value::Integer(n) if n >= 0 => {
+                    caps.max_fork_depth = u32::try_from(n).map_err(|_| VmError::InvalidArgument {
+                        syscall: "spawn".to_owned(),
+                        detail: format!("'max_fork_depth' out of u32 range: {n}"),
+                    })?;
+                }
+                Value::Integer(n) => {
+                    return Err(VmError::InvalidArgument {
+                        syscall: "spawn".to_owned(),
+                        detail: format!("'max_fork_depth' must be non-negative, got {n}"),
+                    });
+                }
+                other => {
+                    return Err(VmError::InvalidArgument {
+                        syscall: "spawn".to_owned(),
+                        detail: format!(
+                            "'max_fork_depth' must be an integer, got {}",
+                            other.type_name()
+                        ),
+                    });
+                }
+            }
+            Ok(caps)
+        }
+        other => Err(VmError::InvalidArgument {
+            syscall: "spawn".to_owned(),
+            detail: format!(
+                "invalid 'capabilities' (expected table like {{ act_verbs = {{ \"read_file\" }} }} or {{ \"read_file\", \"shell\" }}, got {})",
+                other.type_name()
+            ),
+        }),
+    }
 }
 
 fn format_act_syscall_detail(action: &str, args: &serde_json::Value) -> String {

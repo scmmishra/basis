@@ -561,3 +561,177 @@ done("astro=7.4.14")
         child_vps[1].dynamic_state
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_child_forwards_approval_requests_over_event_stream_and_formats_headless_concisely()
+{
+    struct RoutedChildLlm {
+        parent: Mutex<VecDeque<String>>,
+        child: Mutex<VecDeque<String>>,
+    }
+
+    impl LlmClient for RoutedChildLlm {
+        fn model(&self) -> &str {
+            "claude-opus-5-5"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            viewport: &'a RenderedViewport,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>> {
+            let is_child = viewport.dynamic_state.contains("Active Timeline: worker ");
+            let next = if is_child {
+                self.child.lock().unwrap().pop_front()
+            } else {
+                self.parent.lock().unwrap().pop_front()
+            };
+            Box::pin(async move {
+                let raw_text =
+                    next.ok_or_else(|| RuntimeError::Config("mock LLM exhausted".to_owned()))?;
+                Ok(LlmResponse {
+                    raw_text,
+                    usage: TokenUsage {
+                        input_tokens: 150,
+                        output_tokens: 40,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    },
+                    model: "claude-opus-5-5".to_owned(),
+                })
+            })
+        }
+    }
+
+    let mut cfg = BasisConfig::default();
+    cfg.actions.insert(
+        "shell".to_owned(),
+        ActionConfig {
+            approval: ApprovalPolicy::Human,
+            command: None,
+            driver: None,
+            description: None,
+            timeout_secs: Some(10),
+            network: false,
+        },
+    );
+
+    // Case A: With `event_tx` attached (e.g. basis-tui), child approval is forwarded inline and succeeds.
+    {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let store_dir = workspace.join(".basis");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let parent_script = r#"```lua
+local h = spawn({ name = "worker", prompt = "run echo", capabilities = { "read_file", "shell" } })
+local res = await_all(h)
+done("from_child:" .. res.value)
+```"#;
+        let child_script = r#"```lua
+local out = act("shell", { cmd = "echo child-approved" })
+local decoded = json.decode(out.value)
+done(string.gsub(decoded.stdout, "%s+$", ""))
+```"#;
+
+        let llm = Arc::new(RoutedChildLlm {
+            parent: Mutex::new(VecDeque::from([parent_script.to_owned()])),
+            child: Mutex::new(VecDeque::from([child_script.to_owned()])),
+        });
+
+        let mut rt = BasisRuntime::open(
+            RuntimeConfig {
+                store_root: store_dir,
+                workspace_root: workspace.clone(),
+                config_base_dir: workspace,
+                projections_dir: None,
+                basis_config: cfg.clone(),
+                vm_config: VmConfig::default(),
+                sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+            },
+            root_timeline(&["read_file", "shell"]),
+            llm,
+        )
+        .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<RuntimeEvent>();
+        rt.set_event_sender(Some(tx));
+
+        let approver = tokio::spawn(async move {
+            let mut saw_child_approval = None;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    RuntimeEvent::ApprovalRequested {
+                        action, reply_tx, ..
+                    } => {
+                        saw_child_approval = Some(action);
+                        let _ = reply_tx.send(true);
+                    }
+                    RuntimeEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            saw_child_approval
+        });
+
+        match rt.step_turn().await.unwrap() {
+            StepOutcome::Done { summary, .. } => assert_eq!(summary, "from_child:child-approved"),
+            other => panic!("expected Done('from_child:child-approved'), got {other:?}"),
+        }
+
+        let approval_label = approver.await.unwrap();
+        assert_eq!(approval_label.as_deref(), Some("[child:worker] shell"));
+    }
+
+    // Case B: Without `event_tx` (headless), child approval failure is concise (no raw Debug struct dump).
+    {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let store_dir = workspace.join(".basis");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let parent_script = r#"```lua
+local h = spawn({ name = "worker", prompt = "run echo" })
+local ok, err = pcall(await_all, h)
+assert(not ok, "headless child approval should fail cleanly")
+done(tostring(err))
+```"#;
+        let child_script = r#"```lua
+act("shell", { cmd = "echo nope" })
+done("unreachable")
+```"#;
+
+        let llm = Arc::new(RoutedChildLlm {
+            parent: Mutex::new(VecDeque::from([parent_script.to_owned()])),
+            child: Mutex::new(VecDeque::from([child_script.to_owned()])),
+        });
+
+        let mut rt = BasisRuntime::open(
+            RuntimeConfig {
+                store_root: store_dir,
+                workspace_root: workspace.clone(),
+                config_base_dir: workspace,
+                projections_dir: None,
+                basis_config: cfg,
+                vm_config: VmConfig::default(),
+                sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+            },
+            root_timeline(&["read_file", "shell"]),
+            llm,
+        )
+        .unwrap();
+
+        match rt.step_turn().await.unwrap() {
+            StepOutcome::Done { summary, .. } => {
+                assert!(
+                    summary.contains("requires human approval for action 'shell'"),
+                    "expected concise approval error, got: {summary}"
+                );
+                assert!(
+                    !summary.contains("pending_script") && !summary.contains("AuditEntry"),
+                    "must NOT dump raw Debug struct into parent error: {summary}"
+                );
+            }
+            other => panic!("expected Done with concise child approval error, got {other:?}"),
+        }
+    }
+}
