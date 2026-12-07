@@ -742,3 +742,60 @@ network = true
 
     let _ = server.join();
 }
+
+#[test]
+fn sandbox_provides_writable_ephemeral_scratch_dir_for_cache_and_tmp() {
+    let overlays_tmp = TempDir::new().unwrap();
+    let main_ws = TempDir::new().unwrap();
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+approval = "auto"
+"#,
+    )
+    .unwrap();
+
+    let overlays = Arc::new(Mutex::new(
+        OverlayManager::new(overlays_tmp.path(), main_ws.path()).unwrap(),
+    ));
+    let active = Arc::new(Mutex::new("main".to_owned()));
+    let mut driver = HostActionDriver::new(
+        cfg,
+        overlays,
+        active,
+        ShellSandboxMode::AllowUnsandboxedFallback,
+    );
+
+    let caps = CapabilitySet {
+        fs_globs: set(&["**"]),
+        act_verbs: set(&["shell"]),
+        oracles: set(&[]),
+        network_hosts: set(&[]),
+        max_fork_depth: 2,
+    };
+
+    let out = driver
+        .execute_host(
+            &ActionRequest {
+                action: "shell".to_owned(),
+                args: json!({
+                    "cmd": "printf 'ok' > \"$TMPDIR/t.txt\" && printf 'ok' > \"$NPM_CONFIG_CACHE/c.txt\" && printf 'ok' > \"$XDG_CACHE_HOME/x.txt\" && printf '%s' \"$TMPDIR\""
+                }),
+            },
+            &caps,
+        )
+        .unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&out.payload).unwrap();
+    assert_eq!(
+        val["exit_code"], 0,
+        "sandbox scratch writes failed: stderr={}",
+        val["stderr"]
+    );
+    let scratch_path = std::path::PathBuf::from(val["stdout"].as_str().unwrap().trim());
+    assert!(
+        !scratch_path.exists(),
+        "ephemeral sandbox scratch dir must be cleaned up on command exit: {}",
+        scratch_path.display()
+    );
+}

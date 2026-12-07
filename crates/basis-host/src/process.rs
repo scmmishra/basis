@@ -1,11 +1,51 @@
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::HostError;
+
+static SANDBOX_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Ephemeral per-command writable scratch directory allowed inside the OS sandbox so
+/// tools (`npm`, `pnpm`, `cargo`, `python`, etc.) can write temp/cache files without
+/// touching host `~/.npm`, `~/.cache`, or `/tmp`.
+struct SandboxScratch {
+    root: PathBuf,
+}
+
+impl SandboxScratch {
+    fn create() -> Result<Self, HostError> {
+        let seq = SANDBOX_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("basis-sbx-{}-{seq}", std::process::id()));
+        fs::create_dir_all(dir.join("npm-cache"))?;
+        fs::create_dir_all(dir.join("cache"))?;
+        let canon = fs::canonicalize(&dir)?;
+        Ok(Self { root: canon })
+    }
+
+    fn path(&self) -> &Path {
+        &self.root
+    }
+
+    fn npm_cache_dir(&self) -> PathBuf {
+        self.root.join("npm-cache")
+    }
+
+    fn xdg_cache_dir(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+}
+
+impl Drop for SandboxScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
 
 /// Minimal baseline environment variables forwarded to bounded child subprocesses.
 ///
@@ -71,8 +111,21 @@ pub(crate) fn run_command_bounded(
     sandboxed: bool,
     allow_network: bool,
 ) -> Result<CommandOutput, HostError> {
+    let scratch = if sandboxed {
+        Some(SandboxScratch::create()?)
+    } else {
+        None
+    };
+
     let mut cmd = if sandboxed {
-        build_sandboxed_command(program, args, overlay_dir, sandbox_mode, allow_network)?
+        build_sandboxed_command(
+            program,
+            args,
+            overlay_dir,
+            scratch.as_ref().map(SandboxScratch::path),
+            sandbox_mode,
+            allow_network,
+        )?
     } else {
         let mut c = Command::new(program);
         c.args(args);
@@ -80,6 +133,12 @@ pub(crate) fn run_command_bounded(
     };
 
     apply_safe_child_env(&mut cmd);
+    if let Some(ref s) = scratch {
+        cmd.env("TMPDIR", s.path())
+            .env("NPM_CONFIG_CACHE", s.npm_cache_dir())
+            .env("npm_config_cache", s.npm_cache_dir())
+            .env("XDG_CACHE_HOME", s.xdg_cache_dir());
+    }
 
     cmd.current_dir(overlay_dir)
         .stdin(Stdio::null())
@@ -199,13 +258,14 @@ fn build_sandboxed_command(
     program: &str,
     args: &[String],
     overlay_dir: &Path,
+    scratch_dir: Option<&Path>,
     mode: ShellSandboxMode,
     allow_network: bool,
 ) -> Result<Command, HostError> {
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let profile = macos_seatbelt_profile(overlay_dir, allow_network);
+            let profile = macos_seatbelt_profile(overlay_dir, scratch_dir, allow_network);
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(program).args(args);
             return Ok(cmd);
@@ -232,6 +292,10 @@ fn build_sandboxed_command(
                 .arg("--bind")
                 .arg(overlay_dir)
                 .arg(overlay_dir);
+
+            if let Some(scratch) = scratch_dir {
+                cmd.arg("--bind").arg(scratch).arg(scratch);
+            }
 
             let basis_dir = overlay_dir.join(".basis");
             if basis_dir.exists() {
@@ -267,7 +331,7 @@ fn build_sandboxed_command(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = allow_network;
+        let _ = (scratch_dir, allow_network);
         match mode {
             ShellSandboxMode::Enforce => Err(HostError::SandboxUnavailable(
                 "OS sandboxing is only supported on macOS and Linux".to_owned(),
@@ -282,7 +346,11 @@ fn build_sandboxed_command(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_seatbelt_profile(overlay_dir: &Path, allow_network: bool) -> String {
+fn macos_seatbelt_profile(
+    overlay_dir: &Path,
+    scratch_dir: Option<&Path>,
+    allow_network: bool,
+) -> String {
     let escaped_overlay = escape_seatbelt_path(overlay_dir);
     let escaped_basis = escape_seatbelt_path(&overlay_dir.join(".basis"));
 
@@ -298,6 +366,14 @@ fn macos_seatbelt_profile(overlay_dir: &Path, allow_network: bool) -> String {
         "(deny network*)\n"
     };
 
+    let scratch_rule = match scratch_dir {
+        Some(dir) => {
+            let escaped = escape_seatbelt_path(dir);
+            format!("(allow file-write* (subpath \"{escaped}\"))\n")
+        }
+        None => String::new(),
+    };
+
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -305,6 +381,7 @@ fn macos_seatbelt_profile(overlay_dir: &Path, allow_network: bool) -> String {
          {network_rule}\
          (deny file-write*)\n\
          (allow file-write* (subpath \"{escaped_overlay}\"))\n\
+         {scratch_rule}\
          (deny file-write* (subpath \"{escaped_basis}\"))\n\
          (allow file-write* (literal \"/dev/null\"))\n"
     )

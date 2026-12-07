@@ -357,3 +357,79 @@ done("discovered-npm-view")
         StepOutcome::Done { .. }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewport_surfaces_unpinned_store_key_index_and_json_decode_e2e() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        workspace.join("package.json"),
+        r#"{"name":"site","dependencies":{"astro":"^4.15.11"}}"#,
+    )
+    .unwrap();
+
+    // Turn 1: act("read_file") -> json.decode -> put("fact:astro_version") WITHOUT calling get()
+    // and WITHOUT pinning it.
+    let turn1 = r#"```lua
+local f = act("read_file", { path = "package.json" })
+local outer = json.decode(f.value)
+local pkg = json.decode(outer.content)
+local fact = put("fact:astro_version", pkg.dependencies.astro)
+assert(#fact.depends_on == 1 and fact.depends_on[1] == f.id)
+reply("saved")
+```"#;
+
+    // Turn 2: does NOT re-read package.json; sees fact:astro_version in Available Store Keys
+    // and reads it via peek().
+    let turn2 = r#"```lua
+local c = peek("fact:astro_version")
+assert(c ~= nil and c.value == "^4.15.11")
+done("reused=" .. c.value)
+```"#;
+
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 50,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+    let llm = Arc::new(MockLlm::new(vec![(turn1, usage), (turn2, usage)]));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        llm,
+    )
+    .unwrap();
+
+    assert!(matches!(rt.step_turn().await.unwrap(), StepOutcome::Reply { .. }));
+
+    // Before Turn 2 runs, verify the Viewport exposes `fact:astro_version` in the unpinned key index
+    // without leaking its payload value or `user:turn-*` noise.
+    let vp2 = rt.render_current_viewport().unwrap();
+    let index_section = vp2
+        .dynamic_state
+        .split("### Available Store Keys (unpinned — use peek(key) or get(id))\n")
+        .nth(1)
+        .and_then(|rest| rest.lines().next())
+        .expect("expected unpinned key index line");
+    assert!(
+        index_section.contains("fact:astro_version [INFERRED]"),
+        "expected fact:astro_version in index line, got: {index_section}"
+    );
+    assert!(!index_section.contains("^4.15.11"));
+    assert!(!index_section.contains("user:turn-"));
+
+    match rt.step_turn().await.unwrap() {
+        StepOutcome::Done { summary, .. } => assert_eq!(summary, "reused=^4.15.11"),
+        other => panic!("expected Done('reused=^4.15.11'), got {other:?}"),
+    }
+}

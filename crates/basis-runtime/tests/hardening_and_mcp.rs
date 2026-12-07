@@ -660,14 +660,9 @@ async fn staleness_control_lens_hygiene_fork_epitaphs_and_git_safety() {
 local ref = act("read_file", { path = "ref.txt" })
 local big = act("read_file", { path = "big.txt" })
 
--- Untracked peek() must NOT attach ref.id as a dependency of note:untracked!
-local peeked = peek("file:ref.txt")
-assert(peeked ~= nil and peeked.id == ref.id)
-local untracked = put("note:untracked", "does not depend on ref")
-assert(#untracked.depends_on == 0, "peek() must not add to read_set")
-
--- Explicit deps in put() overrides read_set!
-local _tracked = get(ref.id)
+-- act() auto-registers observed cells in read_set; explicit deps = {} opts out cleanly.
+local auto_dep = put("note:auto", "depends automatically on ref and big")
+assert(#auto_dep.depends_on == 2, "act() must auto-register observed cells in read_set")
 local explicit = put("note:explicit", "depends only on big", { deps = { big.id } })
 assert(#explicit.depends_on == 1 and explicit.depends_on[1] == big.id)
 
@@ -686,7 +681,12 @@ assert(epitaph.key == "dead_end:bad-idea")
 
     let turn2 = r#"
 ```lua
--- Do nothing; after turn 2 completes, turn 1's ephemeral pin on ref expires!
+-- Untracked peek() on an existing cell must NOT attach ref.id as a dependency!
+local peeked = peek("file:ref.txt")
+assert(peeked ~= nil)
+local untracked = put("note:untracked", "does not depend on ref")
+assert(#untracked.depends_on == 0, "peek() must not add to read_set")
+-- After turn 2 completes, turn 1's ephemeral pin on ref expires!
 put("tick:2", "ok")
 ```
 "#;

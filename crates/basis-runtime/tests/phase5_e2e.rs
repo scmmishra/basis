@@ -172,16 +172,16 @@ async fn e2e_case1_external_disk_drift_and_peek_isolation() {
 local f_cfg = act("read_file", { path = "config.txt" })
 local f_ref = act("read_file", { path = "ref.txt" })
 
--- Use untracked peek() on ref.txt BEFORE tracked get() on config.txt so claim:ref has no dep on ref.txt.
+-- Use untracked peek() on ref.txt with explicit deps = {} so claim:ref does not depend on ref.txt.
 local peeked_ref = peek(f_ref.id)
 assert(peeked_ref ~= nil and string.find(peeked_ref.value, "notes", 1, true) ~= nil)
-local claim_ref = put("claim:ref", "reference notes inspected via peek")
+local claim_ref = put("claim:ref", "reference notes inspected via peek", { deps = {} })
 assert(#claim_ref.depends_on == 0, "claim:ref must not depend on peeked ref.txt")
 
--- Use tracked get() on config.txt so claim:config depends on config.txt.
+-- Use tracked get() on config.txt (or explicit deps) so claim:config depends strictly on config.txt.
 local loaded_cfg = get(f_cfg.id)
 assert(string.find(loaded_cfg.value, "v=1", 1, true) ~= nil)
-local claim_cfg = put("claim:config", "config version is v=1")
+local claim_cfg = put("claim:config", "config version is v=1", { deps = { f_cfg.id } })
 assert(#claim_cfg.depends_on == 1 and claim_cfg.depends_on[1] == f_cfg.id)
 
 -- Pin file cells (watched on disk) and both claims.

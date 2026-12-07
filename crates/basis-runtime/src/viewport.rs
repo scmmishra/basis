@@ -10,26 +10,27 @@ use crate::RuntimeError;
 pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing inside the Basis Layer 0 Cognitive Kernel.
 
 ## Kernel Laws
-1. **Pure Present:** You have no chat history and local Luau variables do not persist across turns. Pin cells you need next turn (`query({ pin = { key_or_id } })`), unpin finished ones, and use `ephemeral = true` for one-turn reads.
+1. **Pure Present:** You have no chat history and local Luau variables do not persist across turns. Pin cells you need next turn (`query({ pin = { key_or_id } })`), unpin finished ones, and use `ephemeral = true` for one-turn reads. Check `Available Store Keys` in the Viewport and `peek(key)` before redoing work.
 2. **Truth Engine:** Only an approved Oracle via `verify()` can promote a cell to `"Verified"`. Never trust `"Stale"` cells—re-observe and re-derive them.
-3. **Provenance:** Every `get(id)` adds `id` to the turn's read set; subsequent `put(key, val)` links those dependencies automatically. Use `peek()` for untracked reference reads, or pass explicit `deps`.
+3. **Provenance:** Both `get(id)` and `act()` auto-add their cell IDs to the turn's read set; subsequent `put(key, val)` links those dependencies automatically. Use `peek()` for untracked reads of existing cells, or pass explicit `{ deps = { ... } }` to `put()`.
 4. **Single Block Protocol:** Emit EXACTLY ONE fenced ```lua ... ``` block per turn with zero prose outside it.
    - End with `reply(text)` to answer the user and pause for input (prefer `reply()` in interactive sessions).
    - End with `done(summary)` to finish a subagent or terminate the session.
    - Emit neither to take another autonomous turn (`Continue`).
+   - **No blind parsing:** Use `json.decode(cell.value)` for structured `act()` results, or ephemeral-pin and `Continue` to inspect unfamiliar output before replying.
 5. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
 
 ## Guest Luau Syscall API
 - `Cell`: `{ id, key, provenance, value, depends_on, receipt }` (`provenance`: `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
-- `get(id) -> Cell` | `peek(key_or_id) -> Cell | nil`
+- `get(id) -> Cell` | `peek(key_or_id) -> Cell | nil` | `json.decode(str) -> val` | `json.encode(val) -> str`
 - `put(key, val [, { deps = { id1, ... } }]) -> Cell`
 - `query(filter) -> Cell[]` — fields: `ancestors_of`, `descendants_of`, `provenance`, `stale_frontier`, `key_prefix`, `text_contains`, `pin`, `unpin`, `ephemeral`, `capabilities`
   - Examples: `query({ provenance = "Stale", key_prefix = "claim:" })`, `query({ capabilities = "shell" })`, `query({ pin = { "plan:build" }, ephemeral = true })`, `query({ unpin = { "plan:build" } })`
-- `act(action, args) -> Cell` (`.value` is JSON) — built-ins:
-  - `read_file`: `{ path [, offset, limit] }`
-  - `write_file`: `{ path, content }`
-  - `edit_file`: `{ path, old_str, new_str [, replace_all] }`
-  - `shell`: `{ cmd [, timeout_secs] }`
+- `act(action, args) -> Cell` (`.value` is JSON; decode via `json.decode(cell.value)`) — built-ins:
+  - `read_file`: `{ path [, offset, limit] }` -> `{ path, content, blake3, total_lines, offset, limit }`
+  - `write_file`: `{ path, content }` -> `{ path, bytes_written, blake3 }`
+  - `edit_file`: `{ path, old_str, new_str [, replace_all] }` -> `{ path, replacements, blake3 }`
+  - `shell`: `{ cmd [, timeout_secs] }` -> `{ stdout, stderr, exit_code }`
   - Discover MCP/other actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
@@ -506,6 +507,27 @@ fn format_dynamic_state(
         }
     }
 
+    let unpinned_index = collect_unpinned_key_index(store, pinned_lenses)?;
+    if !unpinned_index.is_empty() {
+        const MAX_INDEX_KEYS: usize = 24;
+        out.push_str("\n### Available Store Keys (unpinned — use peek(key) or get(id))\n");
+        let shown: Vec<String> = unpinned_index
+            .iter()
+            .take(MAX_INDEX_KEYS)
+            .map(|(k, p)| format!("{k} [{p}]"))
+            .collect();
+        if unpinned_index.len() > MAX_INDEX_KEYS {
+            let _ = writeln!(
+                out,
+                "{} (+{} more via query())",
+                shown.join(", "),
+                unpinned_index.len() - MAX_INDEX_KEYS
+            );
+        } else {
+            let _ = writeln!(out, "{}", shown.join(", "));
+        }
+    }
+
     if !dynamic.latest_asserted.is_empty() {
         out.push_str("\n### Human Asserted Input\n");
         for &cid in dynamic.latest_asserted {
@@ -551,4 +573,73 @@ fn format_dynamic_state(
     }
 
     Ok(out)
+}
+
+fn collect_unpinned_key_index(
+    store: &BasisStore,
+    pinned_lenses: &[ResolvedLens],
+) -> Result<Vec<(String, Provenance)>, RuntimeError> {
+    let pinned_keys: BTreeSet<&str> = pinned_lenses
+        .iter()
+        .map(|l| l.display_key.as_str())
+        .collect();
+    let pinned_ids: BTreeSet<CellId> = pinned_lenses.iter().map(|l| l.cell.id()).collect();
+
+    let all_cells = store.query(&QueryFilter::all())?;
+    let mut best_by_key: BTreeMap<String, (Provenance, CellId)> = BTreeMap::new();
+    for cell in all_cells {
+        if pinned_ids.contains(&cell.id()) {
+            continue;
+        }
+        let Some(key) = cell.key() else {
+            continue;
+        };
+        if pinned_keys.contains(key)
+            || key.starts_with("user:")
+            || key == "shell:output"
+            || key == "done"
+        {
+            continue;
+        }
+        let replace = match best_by_key.get(key) {
+            None => true,
+            Some(&(prev_prov, prev_id)) => {
+                provenance_rank(cell.provenance()) > provenance_rank(prev_prov)
+                    || (provenance_rank(cell.provenance()) == provenance_rank(prev_prov)
+                        && cell.id() > prev_id)
+            }
+        };
+        if replace {
+            best_by_key.insert(key.to_owned(), (cell.provenance(), cell.id()));
+        }
+    }
+
+    let mut items: Vec<(String, Provenance)> = best_by_key
+        .into_iter()
+        .map(|(k, (p, _))| (k, p))
+        .collect();
+    items.sort_by(|(ka, pa), (kb, pb)| {
+        index_priority(ka, *pa)
+            .cmp(&index_priority(kb, *pb))
+            .then_with(|| ka.cmp(kb))
+    });
+    Ok(items)
+}
+
+fn index_priority(key: &str, prov: Provenance) -> u8 {
+    if key.starts_with("dead_end:") {
+        0
+    } else if prov == Provenance::Stale {
+        1
+    } else if prov == Provenance::Verified {
+        2
+    } else if key.starts_with("fact:")
+        || key.starts_with("finding:")
+        || key.starts_with("plan:")
+        || key.starts_with("claim:")
+    {
+        3
+    } else {
+        4
+    }
 }

@@ -322,6 +322,45 @@ pub(crate) fn bind_syscalls<'scope, 'env, 'ctx, 'h>(
         .set("require", require_fn)
         .map_err(map_setup_err)?;
 
+    // json.decode(str) / json.encode(val) — pure JSON helpers so guest scripts never
+    // need brittle Lua pattern matching on structured `act()` JSON outputs.
+    let json_tbl = lua.create_table().map_err(map_setup_err)?;
+    let json_decode_fn = scope
+        .create_function(move |lua, raw: String| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| {
+                    to_lua_err(VmError::InvalidArgument {
+                        syscall: "json.decode".to_owned(),
+                        detail: format!("invalid JSON input: {e}"),
+                    })
+                })?;
+            lua.to_value(&parsed)
+        })
+        .map_err(map_setup_err)?;
+    let json_encode_fn = scope
+        .create_function(move |lua, val: Value| {
+            let json_val: serde_json::Value = lua.from_value(val).map_err(|e| {
+                to_lua_err(VmError::InvalidArgument {
+                    syscall: "json.encode".to_owned(),
+                    detail: format!("value cannot be serialized to JSON: {e}"),
+                })
+            })?;
+            serde_json::to_string(&json_val).map_err(|e| {
+                to_lua_err(VmError::InvalidArgument {
+                    syscall: "json.encode".to_owned(),
+                    detail: format!("JSON serialization failed: {e}"),
+                })
+            })
+        })
+        .map_err(map_setup_err)?;
+    json_tbl
+        .set("decode", json_decode_fn)
+        .map_err(map_setup_err)?;
+    json_tbl
+        .set("encode", json_encode_fn)
+        .map_err(map_setup_err)?;
+    globals.set("json", json_tbl).map_err(map_setup_err)?;
+
     Ok(())
 }
 
@@ -600,6 +639,9 @@ fn syscall_act(
     let cell = c
         .store
         .put_observed(output.key, &output.payload, Vec::new())?;
+    // Auto-register the observed cell in the active turn read set so subsequent `put()`
+    // calls inherit provenance automatically (no redundant `get(cell.id)` required).
+    let _ = c.store.get(cell.id())?;
     cell_to_lua(lua, &cell, &output.payload).map_err(map_lua_err)
 }
 

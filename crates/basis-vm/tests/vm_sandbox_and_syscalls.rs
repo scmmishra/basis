@@ -760,3 +760,67 @@ fn binary_payloads_round_trip_losslessly_and_await_all_propagates_missing_blob()
         "expected BlobNotFound from await_all, got {err:?}"
     );
 }
+
+#[test]
+fn json_decode_encode_and_act_auto_read_set_provenance() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file"], &[]);
+    let vm = BasisVm::default();
+
+    struct JsonFileAction;
+    impl ActionHandler for JsonFileAction {
+        fn execute(
+            &mut self,
+            _request: &ActionRequest,
+            _capabilities: &CapabilitySet,
+        ) -> Result<ActionOutput, VmError> {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "path": "package.json",
+                "content": r#"{"dependencies":{"astro":"^4.15.11"}}"#,
+                "blake3": "deadbeef"
+            }))
+            .unwrap();
+            Ok(ActionOutput {
+                key: Some("file:package.json".to_owned()),
+                payload,
+            })
+        }
+    }
+
+    let mut actions = JsonFileAction;
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = UnsupportedSpawnHandler;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    vm.eval_turn(
+        r#"
+        local f = act("read_file", { path = "package.json" })
+        local outer = json.decode(f.value)
+        assert(outer.path == "package.json")
+        local pkg = json.decode(outer.content)
+        assert(pkg.dependencies.astro == "^4.15.11")
+
+        -- put() after act() must automatically inherit f.id in depends_on without calling get(f.id).
+        local fact = put("fact:astro", pkg.dependencies.astro)
+        assert(#fact.depends_on == 1 and fact.depends_on[1] == f.id)
+
+        -- Explicit deps = {} still opts out cleanly.
+        local isolated = put("fact:isolated", json.encode({ astro = pkg.dependencies.astro }), { deps = {} })
+        assert(#isolated.depends_on == 0)
+        assert(json.decode(isolated.value).astro == "^4.15.11")
+        "#,
+        &mut store,
+        &mut host,
+    )
+    .unwrap();
+
+    // Malformed JSON raises InvalidArgument cleanly.
+    let err = vm
+        .eval_turn(r#"json.decode("{not-json")"#, &mut store, &mut host)
+        .unwrap_err();
+    assert!(matches!(err, VmError::InvalidArgument { .. }));
+}
