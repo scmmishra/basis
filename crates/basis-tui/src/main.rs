@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use basis_core::{Budget, BudgetLimits, Timeline};
+use basis_core::Timeline;
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     default_interactive_capabilities, readonly_capabilities, AnthropicClient, BasisRuntime,
@@ -21,15 +21,6 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn default_session_budget() -> Budget {
-    Budget::new(BudgetLimits {
-        max_tokens: 500_000,
-        max_usd_cents: 1_000,
-        max_wall_secs: 3_600,
-        max_turns: 100,
-    })
 }
 
 async fn launch() -> Result<(), String> {
@@ -60,7 +51,7 @@ async fn launch() -> Result<(), String> {
     } else {
         default_interactive_capabilities(&config)
     };
-    let root_timeline = Timeline::root("main", caps, default_session_budget())
+    let root_timeline = Timeline::root("main", caps)
         .map_err(|e| format!("failed to build root timeline: {e}"))?;
 
     let mut runtime = BasisRuntime::open(
@@ -81,7 +72,7 @@ async fn launch() -> Result<(), String> {
     if readonly {
         runtime.store_mut().set_ephemeral_mode(true);
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to prepare readonly session on main: {e}"))?;
 
         let ro_caps = readonly_capabilities();
@@ -107,7 +98,7 @@ async fn launch() -> Result<(), String> {
             .update_root_capabilities(default_interactive_capabilities(&config))
             .map_err(|e| format!("failed to refresh root capabilities: {e}"))?;
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to checkout main timeline: {e}"))?;
     }
 

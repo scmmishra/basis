@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, Timeline};
+use basis_core::{CapabilitySet, Timeline};
 use basis_host::{ActionConfig, ApprovalPolicy, BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     format_projected_slice, load_projection_rules, match_projection_rules, parse_projection_rule,
@@ -26,7 +26,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -36,12 +36,6 @@ fn root_timeline(verbs: &[&str], max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens: 500_000,
-            max_usd_cents: 1_000,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }

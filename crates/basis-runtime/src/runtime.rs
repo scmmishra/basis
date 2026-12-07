@@ -3,12 +3,9 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use basis_core::{
-    Budget, BudgetReservation, BudgetResource, BudgetSpend, CapabilitySet, Cell, CellId, CoreError,
-    Hash, Provenance, Timeline,
-};
+use basis_core::{CapabilitySet, Cell, CellId, Hash, Provenance, Timeline};
 use basis_host::{
     apply_file_mutations, BasisConfig, FileFingerprint, HostActionDriver, HostError,
     HostOracleRunner, McpManager, OverlayManager, PatchMergeReport, ShellSandboxMode,
@@ -108,10 +105,11 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     mcp: Arc<Mutex<McpManager>>,
     file_fingerprints: BTreeMap<CellId, (FileFingerprint, Hash)>,
     vm: BasisVm,
-    budget: Budget,
     viewport: ViewportState,
     audit_log: AuditLog,
     turn_number: u64,
+    cumulative_total_tokens: u64,
+    cumulative_usd_cents: u64,
     cumulative_input_tokens: u64,
     cumulative_cache_read_tokens: u64,
     last_turn_error: Option<String>,
@@ -144,10 +142,14 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 return Err(RuntimeError::Host(HostError::OverlayNotFound(active_name)));
             }
         }
-        let budget = *store.active_timeline().budget();
         let audit_log = AuditLog::new(runtime_cfg.store_root.join("audit.jsonl"));
         let existing_audit = audit_log.read_all()?;
         let existing_turns = existing_audit.iter().map(|e| e.turn).max().unwrap_or(0);
+        let cumulative_total_tokens: u64 = existing_audit
+            .iter()
+            .map(|e| e.usage.total_tokens())
+            .sum();
+        let cumulative_usd_cents: u64 = existing_audit.iter().map(|e| e.usd_cents).sum();
         let cumulative_input_tokens: u64 = existing_audit
             .iter()
             .map(|e| {
@@ -185,10 +187,11 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             mcp,
             file_fingerprints: BTreeMap::new(),
             vm: BasisVm::new(runtime_cfg.vm_config),
-            budget,
             viewport,
             audit_log,
             turn_number: existing_turns,
+            cumulative_total_tokens,
+            cumulative_usd_cents,
             cumulative_input_tokens,
             cumulative_cache_read_tokens,
             last_turn_error: None,
@@ -214,10 +217,16 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         &mut self.store
     }
 
-    /// Returns the runtime's tracked [`Budget`].
+    /// Returns the cumulative tokens spent across audited turns and spawned subagents.
     #[must_use]
-    pub const fn budget(&self) -> &Budget {
-        &self.budget
+    pub const fn total_tokens(&self) -> u64 {
+        self.cumulative_total_tokens
+    }
+
+    /// Returns the cumulative USD cents spent across audited turns and spawned subagents.
+    #[must_use]
+    pub const fn total_usd_cents(&self) -> u64 {
+        self.cumulative_usd_cents
     }
 
     /// Returns a reference to the [`ViewportState`].
@@ -294,9 +303,9 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             timeline: active.name().to_owned(),
             readonly,
             turn: self.turn_number,
-            total_usd_cents: self.budget.spent_usd_cents(),
+            total_usd_cents: self.cumulative_usd_cents,
             cache_hit_pct,
-            remaining_tokens: self.budget.remaining_tokens(),
+            total_tokens: self.cumulative_total_tokens,
             pinned_tokens,
             viewport_token_budget: budget_tokens,
             is_overflow: pinned_tokens > budget_tokens,
@@ -376,12 +385,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         Ok(None)
     }
 
-    /// Checks out `"main"`, optionally resetting `"main"`'s session [`Budget`], and
-    /// synchronizes the runtime's cached active timeline and budget.
-    pub fn checkout_root(&mut self, reset_budget: Option<Budget>) -> Result<(), RuntimeError> {
-        if let Some(fresh_budget) = reset_budget {
-            self.store.reset_root_budget(fresh_budget)?;
-        }
+    /// Checks out `"main"` and synchronizes the runtime's cached active timeline.
+    pub fn checkout_root(&mut self) -> Result<(), RuntimeError> {
         self.store.checkout("main")?;
         {
             let mut active = self.active_timeline.lock().map_err(|_| {
@@ -389,7 +394,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             })?;
             *active = "main".to_owned();
         }
-        self.budget = *self.store.active_timeline().budget();
         Ok(())
     }
 
@@ -405,9 +409,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         requested_caps: &CapabilitySet,
     ) -> Result<(), RuntimeError> {
         let parent_name = self.store.active_timeline().name().to_owned();
-        let child_timeline =
-            self.store
-                .fork_attenuated(name, requested_caps, self.budget.remaining())?;
+        let child_timeline = self.store.fork_attenuated(name, requested_caps)?;
         let is_readonly_caps = !requested_caps.act_verbs.iter().any(|v| v != "read_file")
             && requested_caps.oracles.is_empty();
         {
@@ -428,7 +430,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             })?;
             *active = child_timeline.name().to_owned();
         }
-        self.budget = *child_timeline.budget();
         Ok(())
     }
 
@@ -688,7 +689,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
         let dynamic = DynamicTurnInput {
             turn_number: self.turn_number + 1,
-            budget: &self.budget,
             recent_observed_or_stale: &self.recent_observed_or_stale,
             latest_asserted: &self.latest_asserted,
             last_turn_error: self.last_turn_error.as_deref(),
@@ -709,42 +709,17 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
     /// 1. Check pinned file-backed `Observed` cells for external disk mutations (`stat` + BLAKE3).
     /// 2. Render Viewport (3 deterministic sections + Overflow Manifest / Lens Hygiene).
     /// 3. Call the configured [`LlmClient`] (e.g. Anthropic Messages API).
-    /// 4. Debit token/USD/wall_secs/turn spend and enforce [`Budget::check_limit`].
+    /// 4. Record token/USD spend telemetry for UI and audit visibility.
     /// 5. Extract the single ```lua block (or inject a protocol correction).
     /// 6. Snapshot active overlay and evaluate synchronously in `BasisVm::eval_turn_with_trace()`.
     ///    On unhandled Luau errors, roll back partial disk writes and inject `last_turn_error`.
     /// 7. Pin an audit snapshot and append an [`AuditEntry`].
     pub async fn step_turn(&mut self) -> Result<StepOutcome, RuntimeError> {
-        if let Err(err) = self.budget.check_limit() {
-            let rt_err = RuntimeError::Core(err);
-            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
-            return Err(rt_err);
-        }
-        if self.budget.remaining_turns() == 0 {
-            let rt_err = RuntimeError::Core(CoreError::BudgetExceeded {
-                resource: BudgetResource::Turns,
-                spent: self.budget.spent_turns(),
-                limit: self.budget.max_turns(),
-            });
-            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
-            return Err(rt_err);
-        }
-        if self.budget.remaining_tokens() == 0 {
-            let rt_err = RuntimeError::Core(CoreError::BudgetExceeded {
-                resource: BudgetResource::Tokens,
-                spent: self.budget.spent_tokens(),
-                limit: self.budget.max_tokens(),
-            });
-            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
-            return Err(rt_err);
-        }
-
         if let Err(err) = self.check_external_disk_mutations() {
             self.emit_event(RuntimeEvent::TurnError(err.to_string()));
             return Err(err);
         }
 
-        let turn_start = Instant::now();
         let rendered = match self.render_current_viewport() {
             Ok(r) => r,
             Err(err) => {
@@ -772,8 +747,11 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         };
         let usage = response.usage;
         let usd_cents = usage.estimate_usd_cents(&response.model);
-        let wall_secs = turn_start.elapsed().as_secs();
 
+        self.cumulative_total_tokens = self
+            .cumulative_total_tokens
+            .saturating_add(usage.total_tokens());
+        self.cumulative_usd_cents = self.cumulative_usd_cents.saturating_add(usd_cents);
         self.cumulative_input_tokens = self
             .cumulative_input_tokens
             .saturating_add(usage.input_tokens)
@@ -782,30 +760,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         self.cumulative_cache_read_tokens = self
             .cumulative_cache_read_tokens
             .saturating_add(usage.cache_read_input_tokens);
-
-        let spend_res = self.budget.record_spend(BudgetSpend {
-            tokens: usage.total_tokens(),
-            usd_cents,
-            wall_secs,
-            turns: 1,
-        });
-        let _ = self.store.set_active_budget(self.budget);
-        if let Err(err) = spend_res {
-            let _ = self.record_audit(
-                rendered.viewport_hash,
-                None,
-                Vec::new(),
-                Vec::new(),
-                usage,
-                usd_cents,
-                AuditOutcomeSummary::Error {
-                    message: err.to_string(),
-                },
-            );
-            let rt_err = RuntimeError::Core(err);
-            self.emit_event(RuntimeEvent::TurnError(rt_err.to_string()));
-            return Err(rt_err);
-        }
 
         let script = match extract_luau_block(&response.raw_text) {
             Ok(script) => script,
@@ -832,7 +786,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 self.emit_event(RuntimeEvent::TurnFinished {
                     outcome: Box::new(outcome.clone()),
                     usage,
-                    remaining_budget: self.budget,
+                    total_tokens: self.cumulative_total_tokens,
+                    total_usd_cents: self.cumulative_usd_cents,
                 });
                 return Ok(outcome);
             }
@@ -945,7 +900,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             let _ = tx.send(RuntimeEvent::TurnFinished {
                 outcome: Box::new(outcome.clone()),
                 usage,
-                remaining_budget: self.budget,
+                total_tokens: self.cumulative_total_tokens,
+                total_usd_cents: self.cumulative_usd_cents,
             });
         }
 
@@ -1056,7 +1012,6 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             parent_store_root: self.store.root().to_path_buf(),
             parent_blobs: self.store.blob_store().clone(),
             parent_timeline: active_name,
-            parent_budget: self.budget,
             config: self.config.clone(),
             config_base_dir: self.config_base_dir.clone(),
             projections_dir: self.projections_dir.clone(),
@@ -1066,6 +1021,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             parent_event_tx: self.event_tx.clone(),
             pending_children: BTreeMap::new(),
             next_handle_seq: 0,
+            child_total_tokens: 0,
+            child_usd_cents: 0,
         };
 
         let mut host = HostCallbacks {
@@ -1077,9 +1034,12 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let eval_res = self
             .vm
             .eval_turn_with_trace(&script, &mut self.store, &mut host);
-        spawner.release_unawaited_reservations();
-        self.budget = spawner.parent_budget;
-        let _ = self.store.set_active_budget(self.budget);
+        self.cumulative_total_tokens = self
+            .cumulative_total_tokens
+            .saturating_add(spawner.child_total_tokens);
+        self.cumulative_usd_cents = self
+            .cumulative_usd_cents
+            .saturating_add(spawner.child_usd_cents);
         let mutations = action_driver.drain_mutations();
 
         match eval_res {
@@ -1419,22 +1379,21 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
 struct PendingChild {
     request: SpawnRequest,
-    reservation: BudgetReservation,
     overlay_dir: PathBuf,
 }
 
+const DEFAULT_CHILD_MAX_TURNS: usize = 64;
+
 /// Fractal child timeline spawner implementing [`basis_vm::SpawnHandler`].
 ///
-/// Reserves each child's budget up front via [`Budget::reserve`] so parallel `spawn()`
-/// siblings cannot collectively overspend the parent, strips mutating git verbs from
-/// attenuated child capabilities, runs children concurrently in `await_all()`, and
-/// refunds any unspent budget remainder back to the parent via [`Budget::release_reservation`].
+/// Strips mutating git verbs from attenuated child capabilities, forks CoW overlays,
+/// runs children concurrently in `await_all()`, and aggregates child token/cost spend
+/// into the parent runtime's telemetry.
 struct RuntimeSpawner<L: LlmClient + 'static> {
     llm: Arc<L>,
     parent_store_root: PathBuf,
     parent_blobs: BlobStore,
     parent_timeline: String,
-    parent_budget: Budget,
     config: BasisConfig,
     config_base_dir: PathBuf,
     projections_dir: PathBuf,
@@ -1444,28 +1403,12 @@ struct RuntimeSpawner<L: LlmClient + 'static> {
     parent_event_tx: Option<tokio::sync::mpsc::UnboundedSender<RuntimeEvent>>,
     pending_children: BTreeMap<String, PendingChild>,
     next_handle_seq: u64,
-}
-
-impl<L: LlmClient + 'static> RuntimeSpawner<L> {
-    fn release_unawaited_reservations(&mut self) {
-        let leftover = std::mem::take(&mut self.pending_children);
-        for (_, child) in leftover {
-            let _ = self
-                .parent_budget
-                .release_reservation(child.reservation, BudgetSpend::default());
-        }
-    }
+    child_total_tokens: u64,
+    child_usd_cents: u64,
 }
 
 impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
     fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnHandle, VmError> {
-        // Resolve omitted budget from live remaining parent budget and reserve up front
-        // so parallel siblings cannot oversubscribe the parent.
-        let requested_budget = request
-            .budget
-            .unwrap_or_else(|| self.parent_budget.remaining());
-        let reservation = self.parent_budget.reserve(requested_budget)?;
-
         // Strip mutating git verbs from attenuated child capabilities to prevent .git split-brain.
         let mut child_request = request.clone();
         child_request.capabilities.strip_mutating_git();
@@ -1483,15 +1426,9 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
             if !is_currently_pending && mgr.overlay_dir(&child_request.name).is_ok() {
                 let _ = mgr.remove_overlay(&child_request.name);
             }
-            match mgr.fork_overlay(&self.parent_timeline, &child_request.name) {
-                Ok((dir, _)) => dir,
-                Err(e) => {
-                    let _ = self
-                        .parent_budget
-                        .release_reservation(reservation, BudgetSpend::default());
-                    return Err(e.into_vm_error("spawn"));
-                }
-            }
+            mgr.fork_overlay(&self.parent_timeline, &child_request.name)
+                .map_err(|e| e.into_vm_error("spawn"))?
+                .0
         };
 
         self.next_handle_seq += 1;
@@ -1500,7 +1437,6 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
             id.clone(),
             PendingChild {
                 request: child_request,
-                reservation,
                 overlay_dir,
             },
         );
@@ -1536,8 +1472,7 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
         let parent_event_tx = self.parent_event_tx.clone();
         let approval_gate = Arc::new(tokio::sync::Mutex::new(()));
 
-        let reservations: Vec<BudgetReservation> = batch.iter().map(|p| p.reservation).collect();
-        let batch_len = reservations.len();
+        let batch_len = batch.len();
 
         let outcomes: Vec<ChildRunOutcome> =
             tokio::task::block_in_place(|| {
@@ -1563,32 +1498,30 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                         let child_blobs = parent_blobs.clone();
                         let child_event_tx = parent_event_tx.clone();
                         let child_approval_gate = Arc::clone(&approval_gate);
-                        let child_budget = pending.reservation.child_budget();
                         let child_name = pending.request.name;
                         let child_caps = pending.request.capabilities;
                         let prompt = pending.request.prompt;
-                        let max_turns = child_budget.max_turns().clamp(1, 64) as usize;
 
                         join_set.spawn(async move {
-                            let child_timeline =
-                                match Timeline::root(&child_name, child_caps, child_budget) {
-                                    Ok(t) => t,
-                                    Err(e) => {
-                                        return (
-                                            idx,
-                                            ChildRunOutcome {
-                                                result: Err(RuntimeError::Core(e)),
-                                                spent: BudgetSpend::default(),
-                                            },
-                                        );
-                                    }
-                                };
+                            let child_timeline = match Timeline::root(&child_name, child_caps) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    return (
+                                        idx,
+                                        ChildRunOutcome {
+                                            result: Err(RuntimeError::Core(e)),
+                                            total_tokens: 0,
+                                            usd_cents: 0,
+                                        },
+                                    );
+                                }
+                            };
                             let outcome = run_child_loop_async(
                                 child_cfg,
                                 child_timeline,
                                 child_llm,
                                 prompt,
-                                max_turns,
+                                DEFAULT_CHILD_MAX_TURNS,
                                 &child_blobs,
                                 child_event_tx,
                                 child_approval_gate,
@@ -1615,35 +1548,25 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                                 result: Err(RuntimeError::Config(
                                     "child task terminated unexpectedly".to_owned(),
                                 )),
-                                spent: BudgetSpend::default(),
+                                total_tokens: 0,
+                                usd_cents: 0,
                             })
                         })
                         .collect()
                 })
             });
 
-        // Release every reservation (refunding unspent remainder) and collect Done cells.
         let mut results = Vec::with_capacity(outcomes.len());
         let mut first_error: Option<VmError> = None;
 
-        for (reservation, outcome) in reservations.into_iter().zip(outcomes) {
+        for outcome in outcomes {
+            self.child_total_tokens = self
+                .child_total_tokens
+                .saturating_add(outcome.total_tokens);
+            self.child_usd_cents = self.child_usd_cents.saturating_add(outcome.usd_cents);
             match outcome.result {
-                Ok(cell) => {
-                    if let Err(err) = self
-                        .parent_budget
-                        .release_reservation(reservation, outcome.spent)
-                    {
-                        if first_error.is_none() {
-                            first_error = Some(VmError::Core(err));
-                        }
-                    } else {
-                        results.push(cell);
-                    }
-                }
+                Ok(cell) => results.push(cell),
                 Err(err) => {
-                    let _ = self
-                        .parent_budget
-                        .release_reservation(reservation, outcome.spent);
                     if first_error.is_none() {
                         first_error = Some(VmError::HostError {
                             syscall: "await_all".to_owned(),
@@ -1664,7 +1587,8 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
 
 struct ChildRunOutcome {
     result: Result<Cell, RuntimeError>,
-    spent: BudgetSpend,
+    total_tokens: u64,
+    usd_cents: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1684,7 +1608,8 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
         Err(e) => {
             return ChildRunOutcome {
                 result: Err(e),
-                spent: BudgetSpend::default(),
+                total_tokens: 0,
+                usd_cents: 0,
             };
         }
     };
@@ -1698,7 +1623,8 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
     if let Err(e) = child_rt.submit_user_message(&framed_prompt) {
         return ChildRunOutcome {
             result: Err(e),
-            spent: BudgetSpend::default(),
+            total_tokens: 0,
+            usd_cents: 0,
         };
     }
 
@@ -1706,7 +1632,7 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
     let mut outcome_res: Result<StepOutcome, RuntimeError> = Err(RuntimeError::Config(format!(
         "child timeline '{child_name}' exceeded max_turns ({max_turns}) without done()"
     )));
-    'turns: for _ in 0..max_turns {
+    'turns: for turn_idx in 0..max_turns {
         let mut step = match child_rt.step_turn().await {
             Ok(o) => o,
             Err(err) => {
@@ -1768,9 +1694,7 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
                     }
                 }
                 StepOutcome::Continue { .. } => continue 'turns,
-                StepOutcome::Reply { .. }
-                    if !recovered_reply && child_rt.budget().remaining_turns() > 0 =>
-                {
+                StepOutcome::Reply { .. } if !recovered_reply && turn_idx + 1 < max_turns => {
                     recovered_reply = true;
                     child_rt.last_turn_error = Some(
                         "Headless subagent cannot pause on reply(); return your final answer via done(summary)."
@@ -1785,16 +1709,18 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
             }
         }
     }
-    let spent = BudgetSpend {
-        tokens: child_rt.budget().spent_tokens(),
-        usd_cents: child_rt.budget().spent_usd_cents(),
-        wall_secs: child_rt.budget().spent_wall_secs(),
-        turns: child_rt.budget().spent_turns(),
-    };
+    let total_tokens = child_rt.total_tokens();
+    let usd_cents = child_rt.total_usd_cents();
 
     let outcome = match outcome_res {
         Ok(o) => o,
-        Err(e) => return ChildRunOutcome { result: Err(e), spent },
+        Err(e) => {
+            return ChildRunOutcome {
+                result: Err(e),
+                total_tokens,
+                usd_cents,
+            };
+        }
     };
 
     match outcome {
@@ -1804,38 +1730,44 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
                 Err(e) => {
                     return ChildRunOutcome {
                         result: Err(RuntimeError::Store(e)),
-                        spent,
+                        total_tokens,
+                        usd_cents,
                     };
                 }
             };
             if let Err(e) = parent_blobs.put(&payload) {
                 return ChildRunOutcome {
                     result: Err(RuntimeError::Store(e)),
-                    spent,
+                    total_tokens,
+                    usd_cents,
                 };
             }
             ChildRunOutcome {
                 result: Ok(*cell),
-                spent,
+                total_tokens,
+                usd_cents,
             }
         }
         StepOutcome::Reply { .. } => ChildRunOutcome {
             result: Err(RuntimeError::Config(format!(
                 "child timeline '{child_name}' ended on reply() instead of done(summary)"
             ))),
-            spent,
+            total_tokens,
+            usd_cents,
         },
         StepOutcome::ApprovalRequired { action, .. } => ChildRunOutcome {
             result: Err(RuntimeError::Config(format!(
                 "child timeline '{child_name}' requires human approval for action '{action}'"
             ))),
-            spent,
+            total_tokens,
+            usd_cents,
         },
         StepOutcome::Continue { .. } => ChildRunOutcome {
             result: Err(RuntimeError::Config(format!(
                 "child timeline '{child_name}' ended without calling done(summary)"
             ))),
-            spent,
+            total_tokens,
+            usd_cents,
         },
     }
 }

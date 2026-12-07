@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Budget, BudgetLimits, CapabilityKind, CapabilitySet, CoreError};
+use crate::{CapabilityKind, CapabilitySet, CoreError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Lineage {
@@ -8,7 +8,7 @@ enum Lineage {
     Child { parent: String },
 }
 
-/// Metadata describing an execution timeline, its lineage, capabilities, and budget.
+/// Metadata describing an execution timeline, its lineage, and capabilities.
 ///
 /// Illegal timeline states (empty names, self-parenting, invalid capability patterns)
 /// are rejected at both construction and deserialization boundaries.
@@ -18,7 +18,6 @@ pub struct Timeline {
     name: String,
     lineage: Lineage,
     capabilities: CapabilitySet,
-    budget: Budget,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -26,7 +25,6 @@ struct RawTimeline {
     name: String,
     parent: Option<String>,
     capabilities: CapabilitySet,
-    budget: Budget,
 }
 
 impl From<Timeline> for RawTimeline {
@@ -39,7 +37,6 @@ impl From<Timeline> for RawTimeline {
             name: timeline.name,
             parent,
             capabilities: timeline.capabilities,
-            budget: timeline.budget,
         }
     }
 }
@@ -66,38 +63,30 @@ impl TryFrom<RawTimeline> for Timeline {
             name: raw.name,
             lineage,
             capabilities: raw.capabilities,
-            budget: raw.budget,
         })
     }
 }
 
 impl Timeline {
     /// Creates a root timeline with no parent.
-    pub fn root(
-        name: impl Into<String>,
-        capabilities: CapabilitySet,
-        budget: Budget,
-    ) -> Result<Self, CoreError> {
+    pub fn root(name: impl Into<String>, capabilities: CapabilitySet) -> Result<Self, CoreError> {
         let name = name.into();
         validate_timeline_name(&name)?;
         capabilities.validate()?;
-        budget.check_limit()?;
 
         Ok(Self {
             name,
             lineage: Lineage::Root,
             capabilities,
-            budget,
         })
     }
 
-    /// Spawns a child timeline with strictly attenuated capabilities, decremented
-    /// fork depth ceiling, and a sub-budget bounded by this timeline's remaining budget.
+    /// Spawns a child timeline with strictly attenuated capabilities and a decremented
+    /// fork depth ceiling.
     pub fn spawn_child(
         &self,
         name: impl Into<String>,
         requested_capabilities: &CapabilitySet,
-        requested_budget: BudgetLimits,
     ) -> Result<Self, CoreError> {
         let name = name.into();
         validate_timeline_name(&name)?;
@@ -125,7 +114,6 @@ impl Timeline {
         }
 
         let capabilities = self.capabilities.attenuate(requested_capabilities)?;
-        let budget = self.budget.sub_budget(requested_budget)?;
 
         Ok(Self {
             name,
@@ -133,7 +121,6 @@ impl Timeline {
                 parent: self.name.clone(),
             },
             capabilities,
-            budget,
         })
     }
 
@@ -156,18 +143,6 @@ impl Timeline {
     #[must_use]
     pub const fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
-    }
-
-    /// Returns the timeline's [`Budget`].
-    #[must_use]
-    pub const fn budget(&self) -> &Budget {
-        &self.budget
-    }
-
-    /// Returns a mutable reference to the timeline's [`Budget`] for recording spend.
-    #[must_use]
-    pub const fn budget_mut(&mut self) -> &mut Budget {
-        &mut self.budget
     }
 }
 

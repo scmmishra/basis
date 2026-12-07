@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, CoreError, Provenance, Timeline};
+use basis_core::{CapabilitySet, Provenance, Timeline};
 use basis_host::{
     ActionConfig, ApprovalPolicy, BasisConfig, HostError, McpServerConfig, OracleConfig,
     ShellSandboxMode,
@@ -34,7 +34,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], oracles: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], oracles: &[&str], _max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -44,12 +44,6 @@ fn root_timeline(verbs: &[&str], oracles: &[&str], max_tokens: u64, max_turns: u
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -312,12 +306,6 @@ local h = spawn({
         network_hosts = {},
         max_fork_depth = 1,
     },
-    budget = {
-        max_tokens = 2000,
-        max_usd_cents = 50,
-        max_wall_secs = 60,
-        max_turns = 2,
-    },
     prompt = "run 1",
 })
 local r = await_all(h)
@@ -333,12 +321,6 @@ local h = spawn({
         oracles = {},
         network_hosts = {},
         max_fork_depth = 1,
-    },
-    budget = {
-        max_tokens = 2000,
-        max_usd_cents = 50,
-        max_wall_secs = 60,
-        max_turns = 2,
     },
     prompt = "run 2",
 })
@@ -378,7 +360,7 @@ done("write_allowed=" .. tostring(ok))
 
     let out1 = rt.step_turn().await.unwrap();
     assert!(matches!(out1, StepOutcome::Reply { .. }));
-    assert_eq!(rt.budget().spent_turns(), 2); // 1 parent + 1 child
+    assert_eq!(rt.total_tokens(), 2 * 400); // 1 parent + 1 child
 
     let out2 = rt.step_turn().await.unwrap();
     match out2 {
@@ -391,11 +373,11 @@ done("write_allowed=" .. tostring(ok))
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // Total turns = 2 parent turns + 1 child1 turn + 1 child2 turn = 4 (NOT 5 from double-billing).
+    // Total tokens = 2 parent turns + 1 child1 turn + 1 child2 turn = 4 * 400 (NOT double-billed).
     assert_eq!(
-        rt.budget().spent_turns(),
-        4,
-        "child 2 must not double-bill child 1's prior turns"
+        rt.total_tokens(),
+        4 * 400,
+        "child 2 must not double-bill child 1's prior tokens"
     );
 }
 
@@ -824,45 +806,6 @@ done("left-on-ghost")
             "opening a non-root active timeline whose overlay dir is missing must error instead of binding workspace_root"
         );
     }
-
-    // --- Subtest C (#17): Turn exceeding budget still persists spend & writes audit entry ---
-    let dir2 = TempDir::new().unwrap();
-    let ws2 = dir2.path().join("workspace");
-    let store2 = ws2.join(".basis");
-    fs::create_dir_all(&ws2).unwrap();
-
-    let llm2 = Arc::new(ScriptedLlm::new(vec!["```lua\ndone(\"ok\")\n```"]));
-    let mut rt2 = BasisRuntime::open(
-        RuntimeConfig {
-            store_root: store2,
-            workspace_root: ws2.clone(),
-            config_base_dir: ws2,
-            projections_dir: None,
-            basis_config: BasisConfig::default(),
-            vm_config: VmConfig::default(),
-            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
-        },
-        // ScriptedLlm returns 100 + 50 + 250 = 400 tokens > max_tokens = 100
-        root_timeline(&["read_file"], &[], 100, 10),
-        llm2,
-    )
-    .unwrap();
-
-    let err = rt2.step_turn().await.unwrap_err();
-    assert!(matches!(
-        err,
-        RuntimeError::Core(CoreError::BudgetExceeded { .. })
-    ));
-    assert!(
-        rt2.store().active_timeline().budget().spent_tokens() >= 400,
-        "spent tokens from the over-budget LLM call must be persisted"
-    );
-    let audit = rt2.audit_log().read_all().unwrap();
-    assert_eq!(
-        audit.len(),
-        1,
-        "paid over-budget LLM turn must still be recorded in audit.jsonl"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -978,21 +921,20 @@ done("prov=" .. c.provenance)
 }
 
 // ---------------------------------------------------------------------------
-// #2 & #18: checkout_root resets exhausted session budget & syncs runtime
+// #2 & #18: checkout_root restores main timeline cleanly across reopened sessions
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tdd_checkout_root_resets_exhausted_session_budget_and_syncs_runtime() {
+async fn tdd_checkout_root_preserves_cells_and_syncs_runtime() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().join("workspace");
     let store_dir = workspace.join(".basis");
     fs::create_dir_all(&workspace).unwrap();
 
-    // Session 1: 1-turn budget gets completely exhausted on Turn 1.
+    // Session 1: write a cell on main.
     {
         let llm = Arc::new(ScriptedLlm::new(vec![
             "```lua\nput(\"note:keep\", \"preserved\")\ndone(\"s1-done\")\n```",
-            "```lua\ndone(\"should-fail\")\n```",
         ]));
         let mut rt = BasisRuntime::open(
             RuntimeConfig {
@@ -1010,14 +952,9 @@ async fn tdd_checkout_root_resets_exhausted_session_budget_and_syncs_runtime() {
         .unwrap();
 
         assert!(matches!(rt.step_turn().await.unwrap(), StepOutcome::Done { .. }));
-        let err = rt.step_turn().await.unwrap_err();
-        assert!(matches!(
-            err,
-            RuntimeError::Core(CoreError::BudgetExceeded { .. })
-        ));
     }
 
-    // Session 2: reopening the store sees exhausted budget until checkout_root resets it.
+    // Session 2: reopening the store preserves cells and `checkout_root()` syncs main cleanly.
     let llm2 = Arc::new(ScriptedLlm::new(vec![
         "```lua\nlocal c = peek(\"note:keep\")\nassert(c ~= nil and c.value == \"preserved\")\ndone(\"s2-ok\")\n```",
     ]));
@@ -1035,17 +972,7 @@ async fn tdd_checkout_root_resets_exhausted_session_budget_and_syncs_runtime() {
         llm2,
     )
     .unwrap();
-    assert_eq!(rt2.budget().remaining_turns(), 0);
-
-    let fresh_budget = Budget::new(BudgetLimits {
-        max_tokens: 50_000,
-        max_usd_cents: 500,
-        max_wall_secs: 600,
-        max_turns: 5,
-    });
-    rt2.checkout_root(Some(fresh_budget)).unwrap();
-    assert_eq!(rt2.budget().remaining_turns(), 5);
-    assert_eq!(rt2.store().active_timeline().budget().remaining_turns(), 5);
+    rt2.checkout_root().unwrap();
 
     match rt2.step_turn().await.unwrap() {
         StepOutcome::Done { summary, .. } => assert_eq!(summary, "s2-ok"),

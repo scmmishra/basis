@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use basis_core::{
-    BlobHash, Budget, BudgetLimits, BudgetResource, BudgetSpend, CapabilityKind, CapabilitySet,
-    Cell, CellId, CoreError, Hash, Provenance, Receipt, Timeline,
+    BlobHash, CapabilityKind, CapabilitySet, Cell, CellId, CoreError, Hash, Provenance, Receipt,
+    Timeline,
 };
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -28,15 +28,6 @@ fn sample_parent_caps() -> CapabilitySet {
         network_hosts: set(&["api.github.com", "*.example.com", "localhost:3000"]),
         max_fork_depth: 3,
     }
-}
-
-fn sample_parent_budget() -> Budget {
-    Budget::new(BudgetLimits {
-        max_tokens: 100_000,
-        max_usd_cents: 500,
-        max_wall_secs: 600,
-        max_turns: 20,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -546,163 +537,6 @@ fn capability_attenuate_rejects_increasing_max_fork_depth() {
 }
 
 // ---------------------------------------------------------------------------
-// Budget attenuation & limit tracking tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn budget_tracks_spend_and_checks_limits() {
-    let mut budget = sample_parent_budget();
-    assert!(budget.check_limit().is_ok());
-    assert!(!budget.is_exhausted());
-
-    budget
-        .record_spend(BudgetSpend {
-            tokens: 40_000,
-            usd_cents: 200,
-            wall_secs: 120,
-            turns: 5,
-        })
-        .unwrap();
-
-    assert_eq!(budget.remaining_tokens(), 60_000);
-    assert_eq!(budget.remaining_usd_cents(), 300);
-    assert_eq!(budget.remaining_wall_secs(), 480);
-    assert_eq!(budget.remaining_turns(), 15);
-    assert!(budget.check_limit().is_ok());
-
-    // Spending exactly up to a limit is allowed (not exceeded), though exhausted.
-    budget
-        .record_spend(BudgetSpend {
-            tokens: 60_000,
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(budget.remaining_tokens(), 0);
-    assert!(budget.is_exhausted());
-    assert!(budget.check_limit().is_ok());
-
-    // Exceeding by 1 token triggers BudgetExceeded.
-    let err = budget
-        .record_spend(BudgetSpend {
-            tokens: 1,
-            ..Default::default()
-        })
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::BudgetExceeded {
-            resource: BudgetResource::Tokens,
-            spent: 100_001,
-            limit: 100_000,
-        }
-    );
-}
-
-#[test]
-fn budget_sub_budget_enforces_remaining_allowance_across_all_dimensions() {
-    let mut parent = sample_parent_budget();
-    parent
-        .record_spend(BudgetSpend {
-            tokens: 70_000,
-            usd_cents: 350,
-            wall_secs: 400,
-            turns: 14,
-        })
-        .unwrap();
-
-    // Remaining: tokens=30_000, usd_cents=150, wall_secs=200, turns=6
-    let valid_req = BudgetLimits {
-        max_tokens: 30_000,
-        max_usd_cents: 150,
-        max_wall_secs: 200,
-        max_turns: 6,
-    };
-    let child = parent.sub_budget(valid_req).unwrap();
-    assert_eq!(child.limits(), valid_req);
-    assert_eq!(child.spent_tokens(), 0);
-    assert_eq!(child.spent_usd_cents(), 0);
-    assert_eq!(child.spent_wall_secs(), 0);
-    assert_eq!(child.spent_turns(), 0);
-
-    // Exceeding tokens
-    let err = parent
-        .sub_budget(BudgetLimits {
-            max_tokens: 30_001,
-            ..valid_req
-        })
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::BudgetAttenuationExceeded {
-            resource: BudgetResource::Tokens,
-            requested: 30_001,
-            remaining: 30_000,
-        }
-    );
-
-    // Exceeding usd_cents
-    let err = parent
-        .sub_budget(BudgetLimits {
-            max_usd_cents: 151,
-            ..valid_req
-        })
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::BudgetAttenuationExceeded {
-            resource: BudgetResource::UsdCents,
-            requested: 151,
-            remaining: 150,
-        }
-    );
-
-    // Exceeding wall_secs
-    let err = parent
-        .sub_budget(BudgetLimits {
-            max_wall_secs: 201,
-            ..valid_req
-        })
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::BudgetAttenuationExceeded {
-            resource: BudgetResource::WallSecs,
-            requested: 201,
-            remaining: 200,
-        }
-    );
-
-    // Exceeding turns
-    let err = parent
-        .sub_budget(BudgetLimits {
-            max_turns: 7,
-            ..valid_req
-        })
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CoreError::BudgetAttenuationExceeded {
-            resource: BudgetResource::Turns,
-            requested: 7,
-            remaining: 6,
-        }
-    );
-
-    // If parent itself exceeds its budget, even a zero sub-budget is rejected.
-    let _ = parent.record_spend(BudgetSpend {
-        turns: 7,
-        ..Default::default()
-    });
-    assert!(matches!(
-        parent.sub_budget(BudgetLimits::default()),
-        Err(CoreError::BudgetExceeded {
-            resource: BudgetResource::Turns,
-            ..
-        })
-    ));
-}
-
-// ---------------------------------------------------------------------------
 // Timeline tests
 // ---------------------------------------------------------------------------
 
@@ -712,7 +546,7 @@ fn timeline_spawn_enforces_lineage_attenuation_and_fork_depth() {
         max_fork_depth: 1,
         ..sample_parent_caps()
     };
-    let root = Timeline::root("main", root_caps, sample_parent_budget()).unwrap();
+    let root = Timeline::root("main", root_caps).unwrap();
     assert_eq!(root.name(), "main");
     assert_eq!(root.parent(), None);
 
@@ -725,14 +559,14 @@ fn timeline_spawn_enforces_lineage_attenuation_and_fork_depth() {
         max_fork_depth: 1,
     };
     assert!(matches!(
-        root.spawn_child("worker-bad-depth", &same_depth_caps, root.budget().limits()),
+        root.spawn_child("worker-bad-depth", &same_depth_caps),
         Err(CoreError::CapabilityEscalation {
             kind: CapabilityKind::MaxForkDepth,
             ..
         })
     ));
 
-    // Valid child with max_fork_depth = 0 and attenuated caps/budget.
+    // Valid child with max_fork_depth = 0 and attenuated caps.
     let child_caps = CapabilitySet {
         fs_globs: set(&["src/core/**"]),
         act_verbs: set(&["read_file"]),
@@ -740,31 +574,31 @@ fn timeline_spawn_enforces_lineage_attenuation_and_fork_depth() {
         network_hosts: set(&[]),
         max_fork_depth: 0,
     };
-    let child_budget = BudgetLimits {
-        max_tokens: 10_000,
-        max_usd_cents: 50,
-        max_wall_secs: 60,
-        max_turns: 5,
-    };
 
-    let child = root
-        .spawn_child("worker-1", &child_caps, child_budget)
-        .unwrap();
+    let child = root.spawn_child("worker-1", &child_caps).unwrap();
     assert_eq!(child.name(), "worker-1");
     assert_eq!(child.parent(), Some("main"));
     assert_eq!(child.capabilities(), &child_caps);
-    assert_eq!(child.budget().limits(), child_budget);
 
     // Child at max_fork_depth = 0 cannot spawn a grandchild.
     assert!(matches!(
-        child.spawn_child("grandchild", &CapabilitySet::empty(), BudgetLimits::default()),
+        child.spawn_child("grandchild", &CapabilitySet::empty()),
         Err(CoreError::MaxForkDepthExceeded { .. })
     ));
 
-    // Serde round-trip of Timeline.
+    // Serde round-trip of Timeline (and backwards-compatibility ignoring legacy `budget` field).
     let json = serde_json::to_string(&child).unwrap();
     let decoded: Timeline = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, child);
+
+    let legacy_json = serde_json::json!({
+        "name": "main",
+        "parent": null,
+        "capabilities": sample_parent_caps(),
+        "budget": { "max_tokens": 500000, "spent_tokens": 0 }
+    });
+    let decoded_legacy: Timeline = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded_legacy.name(), "main");
 }
 
 // ---------------------------------------------------------------------------

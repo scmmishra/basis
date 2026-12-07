@@ -89,11 +89,16 @@ pub trait LlmClient: Send + Sync {
 
 /// Extracts the single fenced ```lua (or ```luau) code block from an assistant response.
 ///
+/// Tracks Luau long-bracket string/comment literals (`[[...]]`, `[=[...]=]`) so nested
+/// markdown code fences (```` ``` ````) inside `reply([[ ... ]])` never prematurely close
+/// the outer Luau fence.
+///
 /// Fails with [`RuntimeError::ProtocolError`] if zero or more than one Luau code blocks
 /// are present so the runtime can inject a compact self-correction into the next turn.
 pub fn extract_luau_block(response: &str) -> Result<String, RuntimeError> {
     let mut blocks: Vec<String> = Vec::new();
     let mut in_lua_block = false;
+    let mut long_bracket_eqs: Option<usize> = None;
     let mut current = Vec::<&str>::new();
 
     for line in response.lines() {
@@ -103,14 +108,16 @@ pub fn extract_luau_block(response: &str) -> Result<String, RuntimeError> {
                 let lang = after_ticks.trim().to_ascii_lowercase();
                 if lang == "lua" || lang == "luau" {
                     in_lua_block = true;
+                    long_bracket_eqs = None;
                     current.clear();
                 }
             }
-        } else if trimmed == "```" {
+        } else if long_bracket_eqs.is_none() && trimmed == "```" {
             blocks.push(current.join("\n"));
             current.clear();
             in_lua_block = false;
         } else {
+            advance_luau_long_bracket_state(line, &mut long_bracket_eqs);
             current.push(line);
         }
     }
@@ -137,5 +144,92 @@ pub fn extract_luau_block(response: &str) -> Result<String, RuntimeError> {
         n => Err(RuntimeError::ProtocolError(format!(
             "expected exactly one ```lua fenced code block, found {n}; combine all syscalls into a single ```lua block"
         ))),
+    }
+}
+
+fn match_open_long_bracket(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    if bytes.get(pos) != Some(&b'[') {
+        return None;
+    }
+    let mut i = pos + 1;
+    let mut eqs = 0usize;
+    while bytes.get(i) == Some(&b'=') {
+        eqs += 1;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'[') {
+        Some((eqs, i + 1))
+    } else {
+        None
+    }
+}
+
+fn match_close_long_bracket(bytes: &[u8], pos: usize, eqs: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b']') {
+        return None;
+    }
+    let mut i = pos + 1;
+    for _ in 0..eqs {
+        if bytes.get(i) != Some(&b'=') {
+            return None;
+        }
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b']') {
+        Some(i + 1)
+    } else {
+        None
+    }
+}
+
+fn advance_luau_long_bracket_state(line: &str, state: &mut Option<usize>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(eqs) = *state {
+            if let Some(next_i) = match_close_long_bracket(bytes, i, eqs) {
+                *state = None;
+                i = next_i;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                if let Some((eqs, next_i)) = match_open_long_bracket(bytes, i + 2) {
+                    *state = Some(eqs);
+                    i = next_i;
+                } else {
+                    // Single-line comment runs to end of line.
+                    break;
+                }
+            }
+            quote @ (b'"' | b'\'') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = i.saturating_add(2);
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                if let Some((eqs, next_i)) = match_open_long_bracket(bytes, i) {
+                    *state = Some(eqs);
+                    i = next_i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
     }
 }

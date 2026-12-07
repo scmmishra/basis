@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
 
-use basis_core::{
-    Budget, BudgetLimits, CapabilityKind, CapabilitySet, Cell, Hash, Provenance, Timeline,
-};
+use basis_core::{CapabilityKind, CapabilitySet, Cell, Hash, Provenance, Timeline};
 use basis_store::{BasisStore, QueryFilter, StoreError};
 use basis_vm::{
     ActionHandler, ActionOutput, ActionRequest, BasisVm, HostCallbacks, OracleHandler,
@@ -25,12 +23,6 @@ fn open_test_store(dir: &TempDir, verbs: &[&str], oracles: &[&str]) -> BasisStor
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens: 100_000,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns: 20,
-        }),
     )
     .unwrap();
     BasisStore::open_with_root(dir.path(), root).unwrap()
@@ -553,13 +545,8 @@ fn attenuated_child_cannot_escape_via_checkout_to_parent_or_sibling() {
         network_hosts: set(&[]),
         max_fork_depth: 2,
     };
-    let child_budget = store.active_timeline().budget().remaining();
-    store
-        .fork_attenuated("worker-1", &restricted_caps, child_budget)
-        .unwrap();
-    store
-        .fork_attenuated("worker-2", &restricted_caps, child_budget)
-        .unwrap();
+    store.fork_attenuated("worker-1", &restricted_caps).unwrap();
+    store.fork_attenuated("worker-2", &restricted_caps).unwrap();
     store.checkout("worker-1").unwrap();
 
     let mut actions = MockActionHandler::new();

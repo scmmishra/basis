@@ -1,4 +1,4 @@
-use basis_core::{BudgetLimits, CapabilitySet, Cell, CellId, Hash};
+use basis_core::{CapabilitySet, Cell, CellId, Hash};
 use serde::{Deserialize, Serialize};
 
 use crate::VmError;
@@ -103,9 +103,6 @@ pub trait OracleHandler {
 pub struct SpawnRequest {
     pub name: String,
     pub capabilities: CapabilitySet,
-    /// Optional explicit sub-budget requested by the guest script.
-    /// When `None`, the host spawner allocates from its live remaining parent budget.
-    pub budget: Option<BudgetLimits>,
     pub prompt: Option<String>,
     pub model: Option<String>,
 }

@@ -327,9 +327,9 @@ fn render_metadata_rail(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Some(pct) => format!("cache {pct}%"),
         None => "cache —".to_owned(),
     };
-    let rem_str = format_compact_tokens(s.remaining_tokens);
+    let tok_str = format_compact_tokens(s.total_tokens);
     lines.push(Line::from(Span::styled(
-        truncate_to_width(&format!("{cache_str} · {rem_str} left"), max_w),
+        truncate_to_width(&format!("{cache_str} · {tok_str} tok"), max_w),
         theme::muted_style(),
     )));
 

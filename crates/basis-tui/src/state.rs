@@ -80,7 +80,7 @@ impl Default for AppState {
             turn: 0,
             total_usd_cents: 0,
             cache_hit_pct: None,
-            remaining_tokens: 500_000,
+            total_tokens: 0,
             pinned_tokens: 0,
             viewport_token_budget: 32_000,
             is_overflow: false,
@@ -157,11 +157,12 @@ impl AppState {
             }
             RuntimeEvent::TurnFinished {
                 outcome,
-                remaining_budget,
+                total_tokens,
+                total_usd_cents,
                 ..
             } => {
-                self.summary.remaining_tokens = remaining_budget.remaining_tokens();
-                self.summary.total_usd_cents = remaining_budget.spent_usd_cents();
+                self.summary.total_tokens = total_tokens;
+                self.summary.total_usd_cents = total_usd_cents;
                 match *outcome {
                     StepOutcome::Reply {
                         messages,

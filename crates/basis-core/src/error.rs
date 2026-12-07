@@ -27,26 +27,6 @@ impl fmt::Display for CapabilityKind {
     }
 }
 
-/// Resource dimension tracked by a [`crate::Budget`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum BudgetResource {
-    Tokens,
-    UsdCents,
-    WallSecs,
-    Turns,
-}
-
-impl fmt::Display for BudgetResource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tokens => f.write_str("tokens"),
-            Self::UsdCents => f.write_str("usd_cents"),
-            Self::WallSecs => f.write_str("wall_secs"),
-            Self::Turns => f.write_str("turns"),
-        }
-    }
-}
-
 /// Typed kernel errors produced by `basis-core` invariants.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CoreError {
@@ -78,22 +58,6 @@ pub enum CoreError {
     CapabilityEscalation {
         kind: CapabilityKind,
         detail: String,
-    },
-
-    #[error("budget limit exceeded for {resource}: spent {spent} > limit {limit}")]
-    BudgetExceeded {
-        resource: BudgetResource,
-        spent: u64,
-        limit: u64,
-    },
-
-    #[error(
-        "sub-budget request for {resource} exceeds remaining parent budget: requested {requested} > remaining {remaining}"
-    )]
-    BudgetAttenuationExceeded {
-        resource: BudgetResource,
-        requested: u64,
-        remaining: u64,
     },
 
     #[error("max fork depth reached; cannot spawn child timeline from '{parent}'")]

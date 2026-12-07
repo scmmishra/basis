@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use basis_core::{BlobHash, Budget, BudgetLimits, Cell, CellId, Hash, Provenance, Timeline};
+use basis_core::{BlobHash, Cell, CellId, Hash, Provenance, Timeline};
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     default_interactive_capabilities, AuditEntry, AuditOutcomeSummary, BasisRuntime, LlmClient,
@@ -105,15 +105,6 @@ fn slice_columns(buf: &Buffer, x_start: u16, x_end: u16, height: u16) -> Vec<Str
     rows
 }
 
-fn default_test_budget() -> Budget {
-    Budget::new(BudgetLimits {
-        max_tokens: 500_000,
-        max_usd_cents: 1_000,
-        max_wall_secs: 3_600,
-        max_turns: 100,
-    })
-}
-
 fn type_and_submit(state: &mut AppState, text: &str) -> UiAction {
     for ch in text.chars() {
         let act = state.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -184,7 +175,8 @@ async fn e2e_14_tui_event_stream_and_responsive_layout() {
             },
         }),
         usage: TokenUsage::default(),
-        remaining_budget: default_test_budget(),
+        total_tokens: 880,
+        total_usd_cents: 4,
     })
     .expect("send TurnFinished");
     tx.send(RuntimeEvent::ViewportUpdated(ViewportSummary {
@@ -193,7 +185,7 @@ async fn e2e_14_tui_event_stream_and_responsive_layout() {
         turn: 3,
         total_usd_cents: 4,
         cache_hit_pct: Some(75),
-        remaining_tokens: 499_120,
+        total_tokens: 880,
         pinned_tokens: 1_200,
         viewport_token_budget: 8_000,
         is_overflow: false,
@@ -290,7 +282,7 @@ fn e2e_31_tui_slash_commands_without_llm_spend() {
     let ws = TempWorkspace::new("slash");
     let config = BasisConfig::default();
     let caps = default_interactive_capabilities(&config);
-    let root = Timeline::root("main", caps, default_test_budget()).expect("build root timeline");
+    let root = Timeline::root("main", caps).expect("build root timeline");
 
     let mut runtime = BasisRuntime::open(
         RuntimeConfig {
@@ -464,7 +456,7 @@ fn e2e_32_tui_wide_character_and_markdown_wrapping() {
         turn: 1,
         total_usd_cents: 1,
         cache_hit_pct: Some(50),
-        remaining_tokens: 498_000,
+        total_tokens: 2_000,
         pinned_tokens: 300,
         viewport_token_budget: 8_000,
         is_overflow: false,
@@ -526,7 +518,8 @@ fn e2e_32_tui_wide_character_and_markdown_wrapping() {
             },
         }),
         usage: TokenUsage::default(),
-        remaining_budget: default_test_budget(),
+        total_tokens: 2_000,
+        total_usd_cents: 1,
     });
 
     // Verify Markdown wrapping width invariants directly at the 73-col content width of 100x30.

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, CoreError, Provenance, Timeline};
+use basis_core::{CapabilitySet, Provenance, Timeline};
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     AnthropicClient, AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse, RenderedViewport,
@@ -20,7 +20,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn default_root_timeline(max_tokens: u64, max_turns: u64) -> Timeline {
+fn default_root_timeline(_max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -30,12 +30,6 @@ fn default_root_timeline(max_tokens: u64, max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -333,9 +327,8 @@ async fn anthropic_client_sends_exact_cache_control_breakpoints_and_debits_budge
         other => panic!("expected StepOutcome::Reply, got {other:?}"),
     }
 
-    assert_eq!(runtime.budget().spent_tokens(), 150 + 60 + 1200 + 800);
-    assert_eq!(runtime.budget().spent_turns(), 1);
-    assert_eq!(runtime.budget().remaining_tokens(), 10_000 - 2210);
+    assert_eq!(runtime.total_tokens(), 150 + 60 + 1200 + 800);
+    assert_eq!(runtime.viewport_summary().unwrap().turn, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -513,9 +506,9 @@ done("Verified greet() implementation in src/lib.rs")
     assert_eq!(audit[1].snapshot_pin, "turn-2");
     assert!(matches!(audit[1].outcome, AuditOutcomeSummary::Done { .. }));
 
-    // Budget debited across both turns.
-    assert_eq!(runtime.budget().spent_turns(), 2);
-    assert_eq!(runtime.budget().spent_tokens(), 2 * (120 + 45 + 400));
+    // Cumulative spend recorded across both turns.
+    assert_eq!(runtime.viewport_summary().unwrap().turn, 2);
+    assert_eq!(runtime.total_tokens(), 2 * (120 + 45 + 400));
 }
 
 // ---------------------------------------------------------------------------
@@ -599,18 +592,18 @@ approval = "human"
     );
     assert_eq!(llm.seen_viewports().len(), 2); // no extra LLM call!
 
-    // Summing audit.jsonl token usage matches actual budget spend (zero double-counting).
+    // Summing audit.jsonl token usage matches actual runtime spend (zero double-counting).
     let audit = runtime.audit_log().read_all().unwrap();
     let audit_total_tokens: u64 = audit.iter().map(|e| e.usage.total_tokens()).sum();
-    assert_eq!(audit_total_tokens, runtime.budget().spent_tokens());
+    assert_eq!(audit_total_tokens, runtime.total_tokens());
 }
 
 // ---------------------------------------------------------------------------
-// 5. Budget cap enforcement & Fractal spawn() / await_all()
+// 5. Fractal spawn() / await_all() & child spend aggregation
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spawn_and_await_all_runs_attenuated_child_and_budget_limit_enforced() {
+async fn spawn_and_await_all_runs_attenuated_child_and_aggregates_spend() {
     let store_dir = TempDir::new().unwrap();
     let ws_dir = TempDir::new().unwrap();
     fs::write(ws_dir.path().join("data.txt"), "child-observable-data").unwrap();
@@ -623,12 +616,6 @@ async fn spawn_and_await_all_runs_attenuated_child_and_budget_limit_enforced() {
 local h = spawn({
     name = "explorer",
     prompt = "Read data.txt",
-    budget = {
-        max_tokens = 10000,
-        max_usd_cents = 50,
-        max_wall_secs = 60,
-        max_turns = 1,
-    },
 })
 local child_result = await_all(h)
 assert(child_result.value == "found child-observable-data")
@@ -654,7 +641,7 @@ done("found child-observable-data")
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
         },
-        default_root_timeline(20_000, 2), // 1 turn for parent + 1 turn for child = 2 turns total
+        default_root_timeline(20_000, 2),
         llm,
     )
     .unwrap();
@@ -667,16 +654,8 @@ done("found child-observable-data")
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // Both parent turn (1) and child turn (1) were debited against parent's 2-turn budget.
-    assert_eq!(runtime.budget().spent_turns(), 2);
-    assert_eq!(runtime.budget().remaining_turns(), 0);
-
-    // Attempting another turn when remaining_turns == 0 fails BEFORE calling the LLM!
-    let err = runtime.step_turn().await.unwrap_err();
-    assert!(
-        matches!(err, RuntimeError::Core(CoreError::BudgetExceeded { .. })),
-        "expected BudgetExceeded on exhausted budget, got {err:?}"
-    );
+    // Cumulative tokens include both parent turn and child turn.
+    assert_eq!(runtime.total_tokens(), 2 * (120 + 45 + 400));
 }
 
 // ---------------------------------------------------------------------------

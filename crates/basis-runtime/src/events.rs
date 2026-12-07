@@ -1,4 +1,4 @@
-use basis_core::{Budget, CellId, Provenance};
+use basis_core::{CellId, Provenance};
 use basis_vm::SyscallRecord;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -23,7 +23,7 @@ pub struct ViewportSummary {
     pub total_usd_cents: u64,
     /// Cumulative prompt-cache hit percentage (`0..=100`), or `None` if no input tokens yet.
     pub cache_hit_pct: Option<u8>,
-    pub remaining_tokens: u64,
+    pub total_tokens: u64,
     pub pinned_tokens: usize,
     pub viewport_token_budget: usize,
     pub is_overflow: bool,
@@ -47,12 +47,13 @@ pub enum RuntimeEvent {
         args: serde_json::Value,
         reply_tx: oneshot::Sender<bool>,
     },
-    /// The turn finished with a structured [`StepOutcome`], token usage, and updated [`Budget`].
+    /// The turn finished with a structured [`StepOutcome`], token usage, and cumulative spend telemetry.
     TurnFinished {
         outcome: Box<StepOutcome>,
         usage: TokenUsage,
-        remaining_budget: Budget,
+        total_tokens: u64,
+        total_usd_cents: u64,
     },
-    /// An error occurred during turn execution (LLM, budget, protocol, or host failure).
+    /// An error occurred during turn execution (LLM, protocol, or host failure).
     TurnError(String),
 }

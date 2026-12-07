@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use basis_core::{Budget, Cell, CellId, Hash, Provenance};
+use basis_core::{Cell, CellId, Hash, Provenance};
 use basis_store::{BasisStore, QueryFilter};
 use serde::{Deserialize, Serialize};
 
@@ -37,7 +37,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
   - Discover configured/MCP actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
-- `spawn({ name, prompt [, capabilities, budget, model] }) -> Handle` (`capabilities`: omit to inherit attenuated parent, `{ "read_file", ... }` for `act_verbs`, or partial `{ fs_globs, act_verbs, oracles, network_hosts, max_fork_depth }`) | `await_all(h1, ...) -> Cell...`
+- `spawn({ name, prompt [, capabilities, model] }) -> Handle` (`capabilities`: omit to inherit attenuated parent, `{ "read_file", ... }` for `act_verbs`, or partial `{ fs_globs, act_verbs, oracles, network_hosts, max_fork_depth }`) | `await_all(h1, ...) -> Cell...`
 - `require("skills.<name>")` (read-only skills in `.basis/skills/`)
 - `reply(text)` | `done(summary)`"#;
 
@@ -169,7 +169,6 @@ pub enum ShellNetworkState {
 #[derive(Debug, Clone)]
 pub struct DynamicTurnInput<'a> {
     pub turn_number: u64,
-    pub budget: &'a Budget,
     pub recent_observed_or_stale: &'a [CellId],
     pub latest_asserted: &'a [CellId],
     pub last_turn_error: Option<&'a str>,
@@ -187,7 +186,7 @@ pub struct RenderedViewport {
     pub system_prompt: String,
     /// Section 2 (cached): Deterministically sorted pinned lenses, or Overflow Manifest.
     pub pinned_lenses: String,
-    /// Section 3 (uncached): Dynamic per-turn state (timeline, budget, recent deltas, errors, user input).
+    /// Section 3 (uncached): Dynamic per-turn state (timeline, recent deltas, errors, user input).
     pub dynamic_state: String,
     /// Deterministic BLAKE3 digest of all three rendered sections.
     pub viewport_hash: Hash,
@@ -504,12 +503,6 @@ fn format_dynamic_state(
     }
     let _ = writeln!(out, "{sandbox_line}");
     let _ = writeln!(out, "Turn: {}", dynamic.turn_number);
-    let rem = dynamic.budget.remaining();
-    let _ = writeln!(
-        out,
-        "Remaining Budget: tokens={} usd_cents={} wall_secs={} turns={}",
-        rem.max_tokens, rem.max_usd_cents, rem.max_wall_secs, rem.max_turns
-    );
 
     if !pinned_lenses.is_empty() {
         out.push_str("\n### Pinned Lens Hygiene\n");
@@ -600,23 +593,31 @@ fn format_dynamic_state(
         }
     }
 
-    if !dynamic.recent_observed_or_stale.is_empty() {
+    let already_rendered: BTreeSet<CellId> = if is_overflow {
+        BTreeSet::new()
+    } else {
+        pinned_lenses.iter().map(|entry| entry.cell.id()).collect()
+    };
+    let unrendered_recent: Vec<&Cell> = dynamic
+        .recent_observed_or_stale
+        .iter()
+        .filter(|cid| !already_rendered.contains(cid))
+        .filter_map(|&cid| store.peek(cid))
+        .filter(|cell| matches!(cell.provenance(), Provenance::Observed | Provenance::Stale))
+        .collect();
+    if !unrendered_recent.is_empty() {
         out.push_str("\n### Recent Observed / Stale Cells\n");
-        for &cid in dynamic.recent_observed_or_stale {
-            if let Some(cell) = store.peek(cid) {
-                if matches!(cell.provenance(), Provenance::Observed | Provenance::Stale) {
-                    let bytes = store.read_blob(cell.payload_ref())?;
-                    let text = String::from_utf8_lossy(&bytes);
-                    let _ = writeln!(
-                        out,
-                        "[{} | {} | key={}]\n{}",
-                        cell.id(),
-                        cell.provenance(),
-                        cell.key().unwrap_or("<anonymous>"),
-                        text
-                    );
-                }
-            }
+        for cell in unrendered_recent {
+            let bytes = store.read_blob(cell.payload_ref())?;
+            let text = String::from_utf8_lossy(&bytes);
+            let _ = writeln!(
+                out,
+                "[{} | {} | key={}]\n{}",
+                cell.id(),
+                cell.provenance(),
+                cell.key().unwrap_or("<anonymous>"),
+                text
+            );
         }
     }
 

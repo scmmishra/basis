@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, Provenance, Timeline};
+use basis_core::{CapabilitySet, Provenance, Timeline};
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse, RenderedViewport, RuntimeConfig,
@@ -25,7 +25,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], _max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -35,12 +35,6 @@ fn root_timeline(verbs: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -359,29 +353,16 @@ async fn e2e_case3_parallel_spawn_budget_and_git_attenuation() {
     run_git(&["config", "user.name", "Basis E2E"]);
     run_git(&["commit", "--allow-empty", "-m", "init"]);
 
-    // Parent starts with max_tokens = 5_000, max_turns = 5.
-    // After parent Turn 1 (400 tokens, 1 turn), remaining = 4_600 tokens, 4 turns.
-    // Subagent A reserves 2_000 tokens (1 turn), Subagent B reserves 2_000 tokens (1 turn).
-    // A hypothetical 3rd sibling requesting 1_000 tokens fails up-front reservation!
     let parent_script = r#"
 ```lua
 local sub_a = spawn({
     name = "sub-a",
     prompt = "try git commit",
-    budget = { max_tokens = 2000, max_usd_cents = 50, max_wall_secs = 60, max_turns = 1 },
 })
 local sub_b = spawn({
     name = "sub-b",
     prompt = "write sub_b.txt",
-    budget = { max_tokens = 2000, max_usd_cents = 50, max_wall_secs = 60, max_turns = 1 },
 })
-
-local ok_over = pcall(spawn, {
-    name = "sub-c-over",
-    prompt = "should exceed parent cap",
-    budget = { max_tokens = 1000, max_usd_cents = 10, max_wall_secs = 10, max_turns = 1 },
-})
-assert(not ok_over, "parallel siblings must not collectively exceed parent budget")
 
 local res_a, res_b = await_all(sub_a, sub_b)
 assert(string.find(res_a.value, "git_commit_denied", 1, true) ~= nil)
@@ -440,11 +421,8 @@ done("wrote:sub_b.txt")
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // Parent budget never exceeded its 5_000 cap and refunded unspent child allowance:
-    // 3 actual turns (parent + sub-a + sub-b) * 400 tokens = 1_200 spent, 3_800 remaining.
-    assert_eq!(runtime.budget().spent_turns(), 3);
-    assert_eq!(runtime.budget().spent_tokens(), 1_200);
-    assert_eq!(runtime.budget().remaining_tokens(), 3_800);
+    // Cumulative spend across parent + sub-a + sub-b = 3 * 400 tokens = 1_200 tokens.
+    assert_eq!(runtime.total_tokens(), 1_200);
 
     // Patch-based merge transfers sub-b's new file cleanly into main without touching .git!
     let report = runtime.merge_child_overlay_patch("sub-b").unwrap();
@@ -897,7 +875,7 @@ done("security-gems-verified")
     let mut caps = root_timeline(&["read_file", "write_file", "edit_file", "shell"], 50_000, 10);
     let mut tl_caps = caps.capabilities().clone();
     tl_caps.oracles.insert("strict_check".to_owned());
-    caps = Timeline::root("main", tl_caps, *caps.budget()).unwrap();
+    caps = Timeline::root("main", tl_caps).unwrap();
 
     let mut rt = BasisRuntime::open(
         RuntimeConfig {

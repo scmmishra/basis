@@ -3,8 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use basis_core::{
-    BlobHash, Budget, BudgetLimits, CapabilitySet, Cell, CellId, CoreError, Hash, Provenance,
-    Receipt, Timeline,
+    BlobHash, CapabilitySet, Cell, CellId, CoreError, Hash, Provenance, Receipt, Timeline,
 };
 
 use crate::blob::BlobStore;
@@ -81,12 +80,6 @@ impl BasisStore {
                 max_fork_depth: DEFAULT_MAX_FORK_DEPTH,
                 ..CapabilitySet::empty()
             },
-            Budget::new(BudgetLimits {
-                max_tokens: u64::MAX,
-                max_usd_cents: u64::MAX,
-                max_wall_secs: u64::MAX,
-                max_turns: u64::MAX,
-            }),
         )?;
         Self::open_with_root(root, default_root)
     }
@@ -445,32 +438,27 @@ impl BasisStore {
     // -----------------------------------------------------------------------
 
     /// Clones the active timeline's hot snapshot into a new child branch `name`,
-    /// decrementing `max_fork_depth` and inheriting remaining budget.
+    /// decrementing `max_fork_depth`.
     pub fn fork(&mut self, name: impl Into<String>) -> Result<Timeline, StoreError> {
         let parent = &self.active.timeline;
         let mut child_caps = parent.capabilities().clone();
         child_caps.max_fork_depth = child_caps.max_fork_depth.saturating_sub(1);
-        let child_budget = parent.budget().remaining();
 
-        self.fork_attenuated(name, &child_caps, child_budget)
+        self.fork_attenuated(name, &child_caps)
     }
 
-    /// Forks the active timeline with explicitly attenuated capabilities and budget.
+    /// Forks the active timeline with explicitly attenuated capabilities.
     pub fn fork_attenuated(
         &mut self,
         name: impl Into<String>,
         requested_caps: &CapabilitySet,
-        requested_budget: BudgetLimits,
     ) -> Result<Timeline, StoreError> {
         let name = name.into();
         if self.db.get_timeline(&name)?.is_some() {
             return Err(StoreError::TimelineAlreadyExists(name));
         }
 
-        let child_timeline =
-            self.active
-                .timeline
-                .spawn_child(name, requested_caps, requested_budget)?;
+        let child_timeline = self.active.timeline.spawn_child(name, requested_caps)?;
 
         let snapshot = self.active.graph.snapshot().clone();
         let record = TimelineRecord {
@@ -526,19 +514,8 @@ impl BasisStore {
         Ok(&self.active.timeline)
     }
 
-    /// Synchronizes the active timeline's live [`Budget`] in RAM and persists it so
-    /// subsequent `spawn()` / `fork()` syscalls attenuate against real remaining allowance.
-    pub fn set_active_budget(&mut self, budget: Budget) -> Result<(), StoreError> {
-        *self.active.timeline.budget_mut() = budget;
-        let record = self
-            .active
-            .record_with_snapshot(self.active.graph.snapshot().clone());
-        self.db.commit(&[], &[&record])?;
-        Ok(())
-    }
-
     /// Refreshes the root (`"main"`) timeline's [`CapabilitySet`] from updated host
-    /// configuration (`basis.toml`), preserving its existing snapshot and budget.
+    /// configuration (`basis.toml`), preserving its existing snapshot.
     pub fn update_root_capabilities(
         &mut self,
         capabilities: CapabilitySet,
@@ -548,33 +525,12 @@ impl BasisStore {
                 DEFAULT_ROOT_TIMELINE.to_owned(),
             ));
         };
-        let refreshed = Timeline::root(
-            DEFAULT_ROOT_TIMELINE,
-            capabilities.clone(),
-            *root_record.timeline.budget(),
-        )?;
+        let refreshed = Timeline::root(DEFAULT_ROOT_TIMELINE, capabilities)?;
         root_record.timeline = refreshed.clone();
         self.db.commit(&[], &[&root_record])?;
 
         if self.active.timeline.name() == DEFAULT_ROOT_TIMELINE {
             self.active.timeline = refreshed;
-        }
-        Ok(())
-    }
-
-    /// Resets the root (`"main"`) timeline's [`Budget`] to a fresh session budget while
-    /// preserving its cells, capabilities, and audit history.
-    pub fn reset_root_budget(&mut self, budget: Budget) -> Result<(), StoreError> {
-        let Some(mut root_record) = self.db.get_timeline(DEFAULT_ROOT_TIMELINE)? else {
-            return Err(StoreError::TimelineNotFound(
-                DEFAULT_ROOT_TIMELINE.to_owned(),
-            ));
-        };
-        *root_record.timeline.budget_mut() = budget;
-        self.db.commit(&[], &[&root_record])?;
-
-        if self.active.timeline.name() == DEFAULT_ROOT_TIMELINE {
-            *self.active.timeline.budget_mut() = budget;
         }
         Ok(())
     }

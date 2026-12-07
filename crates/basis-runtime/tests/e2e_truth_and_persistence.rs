@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, Hash, Provenance, Timeline};
+use basis_core::{CapabilitySet, Hash, Provenance, Timeline};
 use basis_host::{ActionConfig, ApprovalPolicy, BasisConfig, OracleConfig, ShellSandboxMode};
 use basis_runtime::{
     readonly_capabilities, AuditLog, BasisRuntime, LlmClient, LlmResponse, RenderedViewport,
@@ -21,7 +21,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], oracles: &[&str], max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], oracles: &[&str], _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -31,12 +31,6 @@ fn root_timeline(verbs: &[&str], oracles: &[&str], max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens: 500_000,
-            max_usd_cents: 1_000,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -142,17 +136,7 @@ done(tracked.value)
         (turn2, usage_t2),
     ]));
     let store_root = ws.join(".basis");
-    let ro_root = Timeline::root(
-        "main",
-        readonly_capabilities(),
-        Budget::new(BudgetLimits {
-            max_tokens: 500_000,
-            max_usd_cents: 1_000,
-            max_wall_secs: 600,
-            max_turns: 10,
-        }),
-    )
-    .unwrap();
+    let ro_root = Timeline::root("main", readonly_capabilities()).unwrap();
 
     let mut rt = BasisRuntime::open(
         RuntimeConfig {
@@ -579,7 +563,7 @@ reply("saved plan")
 
         rt1.submit_user_message("Create build plan").unwrap();
         assert!(matches!(rt1.step_turn().await.unwrap(), StepOutcome::Reply { .. }));
-        assert_eq!(rt1.budget().spent_tokens(), usage_t1.total_tokens());
+        assert_eq!(rt1.total_tokens(), usage_t1.total_tokens());
     }
 
     // Process 2: reopen from disk in a brand-new BasisRuntime instance and run Turn 2.
@@ -605,9 +589,9 @@ done("resumed:" .. p.value)
         )
         .unwrap();
 
-        // Budget spend from Turn 1 must be restored before Turn 2 even starts.
-        assert_eq!(rt2.budget().spent_tokens(), usage_t1.total_tokens());
-        assert_eq!(rt2.budget().spent_turns(), 1);
+        // Cumulative token spend from Turn 1 must be restored before Turn 2 even starts.
+        assert_eq!(rt2.total_tokens(), usage_t1.total_tokens());
+        assert_eq!(rt2.viewport_summary().unwrap().turn, 1);
 
         let out2 = rt2.step_turn().await.unwrap();
         assert!(matches!(
@@ -627,10 +611,10 @@ done("resumed:" .. p.value)
 
         // Cumulative spend reflects Turn 1 + Turn 2.
         assert_eq!(
-            rt2.budget().spent_tokens(),
+            rt2.total_tokens(),
             usage_t1.total_tokens() + usage_t2.total_tokens()
         );
-        assert_eq!(rt2.budget().spent_turns(), 2);
+        assert_eq!(rt2.viewport_summary().unwrap().turn, 2);
 
         // Audit log shows both turns contiguously (turn 1 then turn 2).
         let entries = AuditLog::new(store_root.join("audit.jsonl")).read_all().unwrap();

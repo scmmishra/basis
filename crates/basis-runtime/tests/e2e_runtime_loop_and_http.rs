@@ -8,9 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use basis_core::{
-    Budget, BudgetLimits, BudgetResource, CapabilitySet, CoreError, Timeline,
-};
+use basis_core::{CapabilitySet, Timeline};
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     AnthropicClient, AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse, RenderedViewport,
@@ -26,7 +24,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn default_root_timeline(max_tokens: u64, max_turns: u64) -> Timeline {
+fn default_root_timeline(_max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -36,12 +34,6 @@ fn default_root_timeline(max_tokens: u64, max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -361,47 +353,18 @@ async fn e2e_06_parallel_spawn_budget_cap_and_git_attenuation() {
     };
     let tokens_per_turn = per_turn_usage.total_tokens(); // 350
 
-    // Root Turn 1 reserves ALL 4 remaining turns across two parallel children (2 + 2),
-    // proves a 3rd sibling cannot oversubscribe the parent, awaits both concurrently,
-    // and continues so the host can merge Subagent B's overlay patch before Root Turn 2.
+    // Root Turn 1 spawns two parallel children without budget boilerplate, awaits both
+    // concurrently, and continues so the host can merge Subagent B's overlay patch before Root Turn 2.
     let root_turn1 = r#"
 ```lua
 local ha = spawn({
     name = "sub_a",
     prompt = "Attempt git commit and report denial",
-    budget = {
-        max_tokens = 4000,
-        max_usd_cents = 40,
-        max_wall_secs = 60,
-        max_turns = 2,
-    },
 })
 local hb = spawn({
     name = "sub_b",
     prompt = "Write sub_b.txt and finish",
-    budget = {
-        max_tokens = 4000,
-        max_usd_cents = 40,
-        max_wall_secs = 60,
-        max_turns = 2,
-    },
 })
-
--- All 4 remaining turns are reserved by sub_a (2) + sub_b (2): spawning a 3rd sibling must fail.
-local over_ok, over_err = pcall(function()
-    return spawn({
-        name = "sub_overflow",
-        prompt = "Should exceed reserved parent budget",
-        budget = {
-            max_tokens = 1000,
-            max_usd_cents = 10,
-            max_wall_secs = 30,
-            max_turns = 1,
-        },
-    })
-end)
-assert(not over_ok, "expected 3rd parallel spawn to be rejected by Budget::reserve")
-assert(string.find(tostring(over_err), "budget") ~= nil or string.find(tostring(over_err), "Budget") ~= nil)
 
 local res_a, res_b = await_all(ha, hb)
 assert(string.find(res_a.value, "git_commit") ~= nil, "expected git_commit denial from sub_a, got: " .. res_a.value)
@@ -446,12 +409,6 @@ done("wrote sub_b.txt")
     ));
 
     // Parent has mutating git capability (`git_commit`), which `spawn()` must strip for children.
-    let parent_limits = BudgetLimits {
-        max_tokens: 10_000,
-        max_usd_cents: 100,
-        max_wall_secs: 300,
-        max_turns: 5,
-    };
     let root_timeline = Timeline::root(
         "main",
         CapabilitySet {
@@ -461,7 +418,6 @@ done("wrote sub_b.txt")
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(parent_limits),
     )
     .unwrap();
 
@@ -476,15 +432,8 @@ done("wrote sub_b.txt")
     let step1 = runtime.step_turn().await.unwrap();
     assert!(matches!(step1, StepOutcome::Continue { .. }));
 
-    // Each child reserved 2 turns / 4000 tokens, but spent only 1 turn / 350 tokens.
-    // Unspent child budget must be refunded back to the parent!
-    assert_eq!(runtime.budget().spent_turns(), 3); // 1 parent + 1 sub_a + 1 sub_b
-    assert_eq!(runtime.budget().remaining_turns(), 2); // 5 - 3 = 2 refunded turns!
-    assert_eq!(runtime.budget().spent_tokens(), 3 * tokens_per_turn);
-    assert_eq!(
-        runtime.budget().remaining_tokens(),
-        parent_limits.max_tokens - 3 * tokens_per_turn
-    );
+    // Cumulative token telemetry aggregates parent + both parallel children (3 * 350).
+    assert_eq!(runtime.total_tokens(), 3 * tokens_per_turn);
 
     // Before merging, sub_b.txt lives only in sub_b's isolated overlay, not on main.
     assert!(!ws_dir.path().join("sub_b.txt").exists());
@@ -497,7 +446,7 @@ done("wrote sub_b.txt")
         "hello from subagent B\n"
     );
 
-    // Turn 2: root spends a refunded turn to verify sub_b.txt on main and finish with done().
+    // Turn 2: root verifies sub_b.txt on main and finishes with done().
     let step2 = runtime.step_turn().await.unwrap();
     match step2 {
         StepOutcome::Done { summary, .. } => {
@@ -506,12 +455,8 @@ done("wrote sub_b.txt")
         other => panic!("expected StepOutcome::Done, got {other:?}"),
     }
 
-    // Combined spend stays strictly within parent BudgetLimits.
-    assert_eq!(runtime.budget().spent_turns(), 4);
-    assert!(runtime.budget().spent_turns() <= parent_limits.max_turns);
-    assert_eq!(runtime.budget().spent_tokens(), 4 * tokens_per_turn);
-    assert!(runtime.budget().spent_tokens() <= parent_limits.max_tokens);
-    assert!(runtime.budget().spent_usd_cents() <= parent_limits.max_usd_cents);
+    // Combined spend reflects all 4 turns (2 parent + 1 sub_a + 1 sub_b).
+    assert_eq!(runtime.total_tokens(), 4 * tokens_per_turn);
 
     // Verify `.git` on main is clean and uncorrupted, with still only the 1 initial commit.
     let fsck = Command::new("git")
@@ -698,10 +643,11 @@ done("updated settings.toml")
         .dynamic_state
         .contains("Human rejected action 'edit_file': not authorized yet"));
 
-    // Snapshot budget immediately before approving to prove replay never double-debits.
-    let budget_before_approve = *runtime.budget();
+    // Snapshot spend immediately before approving to prove replay never double-counts.
+    let tokens_before_approve = runtime.total_tokens();
+    let cents_before_approve = runtime.total_usd_cents();
 
-    // Harness responds Approve -> replays without extra LLM call or extra budget/audit debit.
+    // Harness responds Approve -> replays without extra LLM call or extra spend/audit debit.
     let resumed = runtime.approve_pending_action().unwrap();
     match resumed {
         StepOutcome::Done {
@@ -722,15 +668,16 @@ done("updated settings.toml")
 
     assert_eq!(fs::read_to_string(&target_file).unwrap(), "mode = \"new\"\n");
     assert_eq!(llm.call_count(), 2);
-    assert_eq!(*runtime.budget(), budget_before_approve);
+    assert_eq!(runtime.total_tokens(), tokens_before_approve);
+    assert_eq!(runtime.total_usd_cents(), cents_before_approve);
 
-    // Audit log token and USD sums match exact Budget spend (zero double-counting).
+    // Audit log token and USD sums match exact runtime spend (zero double-counting).
     let audit = runtime.audit_log().read_all().unwrap();
     assert_eq!(audit.len(), 3);
     let audit_tokens: u64 = audit.iter().map(|e| e.usage.total_tokens()).sum();
     let audit_cents: u64 = audit.iter().map(|e| e.usd_cents).sum();
-    assert_eq!(audit_tokens, runtime.budget().spent_tokens());
-    assert_eq!(audit_cents, runtime.budget().spent_usd_cents());
+    assert_eq!(audit_tokens, runtime.total_tokens());
+    assert_eq!(audit_cents, runtime.total_usd_cents());
 }
 
 // ---------------------------------------------------------------------------
@@ -781,69 +728,6 @@ async fn e2e_13_protocol_error_recovery_non_luau_output() {
         .dynamic_state
         .contains("Last Turn Error (Correct This Turn)"));
     assert!(viewports[1].dynamic_state.contains("```lua"));
-}
-
-// ---------------------------------------------------------------------------
-// #15 Budget Exhaustion Hard Stop
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_15_budget_exhaustion_hard_stop() {
-    let store_dir = TempDir::new().unwrap();
-    let ws_dir = TempDir::new().unwrap();
-
-    // Provide 5 Continue responses so any stray 3rd call would visibly increment call_count().
-    let continue_script = "```lua\nput(\"heartbeat:tick\", \"still running\")\n```";
-    let llm = Arc::new(ScriptedLlm::new(vec![
-        continue_script,
-        continue_script,
-        continue_script,
-        continue_script,
-        continue_script,
-    ]));
-
-    let mut runtime = BasisRuntime::open(
-        runtime_cfg(store_dir.path(), ws_dir.path(), BasisConfig::default()),
-        default_root_timeline(100_000, 2), // tight max_turns = 2
-        Arc::clone(&llm),
-    )
-    .unwrap();
-
-    let s1 = runtime.step_turn().await.unwrap();
-    assert!(matches!(s1, StepOutcome::Continue { .. }));
-    assert_eq!(llm.call_count(), 1);
-
-    let s2 = runtime.step_turn().await.unwrap();
-    assert!(matches!(s2, StepOutcome::Continue { .. }));
-    assert_eq!(llm.call_count(), 2);
-    assert_eq!(runtime.budget().spent_turns(), 2);
-    assert_eq!(runtime.budget().remaining_turns(), 0);
-
-    // Attempt 3 must halt immediately with typed BudgetExceeded BEFORE invoking the LLM.
-    let err = runtime.step_turn().await.unwrap_err();
-    match err {
-        RuntimeError::Core(CoreError::BudgetExceeded {
-            resource,
-            spent,
-            limit,
-        }) => {
-            assert_eq!(resource, BudgetResource::Turns);
-            assert_eq!(spent, 2);
-            assert_eq!(limit, 2);
-        }
-        other => panic!("expected BudgetExceeded(Turns), got {other:?}"),
-    }
-
-    // Strictly refused to issue a 3rd LLM call.
-    assert_eq!(llm.call_count(), 2);
-
-    // Audit trail persisted cleanly up to the final completed turn.
-    let audit = runtime.audit_log().read_all().unwrap();
-    assert_eq!(audit.len(), 2);
-    assert_eq!(audit[0].turn, 1);
-    assert_eq!(audit[1].turn, 2);
-    assert_eq!(audit[0].outcome, AuditOutcomeSummary::Continue);
-    assert_eq!(audit[1].outcome, AuditOutcomeSummary::Continue);
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,9 +890,9 @@ async fn e2e_26_anthropic_http_429_529_transient_retry_and_backoff() {
         assert!(headers.starts_with("POST /v1/messages "));
     }
 
-    // Budget and audit log were debited ONLY ONCE for the single successful completion.
-    assert_eq!(runtime.budget().spent_turns(), 1);
-    assert_eq!(runtime.budget().spent_tokens(), 150);
+    // Spend telemetry and audit log recorded ONLY ONCE for the single successful completion.
+    assert_eq!(runtime.viewport_summary().unwrap().turn, 1);
+    assert_eq!(runtime.total_tokens(), 150);
     assert_eq!(runtime.audit_log().read_all().unwrap().len(), 1);
 }
 

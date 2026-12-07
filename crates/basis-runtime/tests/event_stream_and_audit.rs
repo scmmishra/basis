@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, Timeline};
+use basis_core::{CapabilitySet, Timeline};
 use basis_host::{ActionConfig, ApprovalPolicy, BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse, RenderedViewport, RuntimeConfig,
@@ -32,12 +32,6 @@ fn root_timeline(verbs: &[&str]) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens: 100_000,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns: 20,
-        }),
     )
     .unwrap()
 }
@@ -321,12 +315,6 @@ done("discovered-npm-view")
     let root2 = Timeline::root(
         "main",
         basis_runtime::default_interactive_capabilities(&cfg2),
-        Budget::new(BudgetLimits {
-            max_tokens: 100_000,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns: 10,
-        }),
     )
     .unwrap();
     let mut rt2 = BasisRuntime::open(
@@ -495,7 +483,6 @@ async fn subagent_receives_headless_framing_and_recovers_from_accidental_reply()
 local h = spawn({
     name = "research",
     prompt = "Check astro latest version",
-    budget = { max_tokens = 10000, max_usd_cents = 100, max_wall_secs = 60, max_turns = 3 },
 })
 local res = await_all(h)
 done("child=" .. res.value)
@@ -757,17 +744,7 @@ auto_hosts = ["registry.npmjs.org", "crates.io"]
         !root_caps.network_hosts.is_empty(),
         "default_interactive_capabilities must grant network_hosts when shell network is enabled"
     );
-    let root_tl = Timeline::root(
-        "main",
-        root_caps,
-        Budget::new(BudgetLimits {
-            max_tokens: 100_000,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns: 10,
-        }),
-    )
-    .unwrap();
+    let root_tl = Timeline::root("main", root_caps).unwrap();
 
     let mut rt = BasisRuntime::open(
         RuntimeConfig {
@@ -803,5 +780,76 @@ auto_hosts = ["registry.npmjs.org", "crates.io"]
             .contains("Sandbox: mode=readonly shell_net=off"),
         "expected shell_net=off on readonly session, got:\n{}",
         vp_ro.dynamic_state
+    );
+}
+
+#[test]
+fn extract_luau_block_preserves_nested_markdown_fences_inside_long_strings() {
+    let response = "```lua\nreply([[To upgrade, run:\n```bash\nnpx @astrojs/upgrade\n```\nDone.]])\n```";
+    let extracted = basis_runtime::extract_luau_block(response).unwrap();
+    assert!(
+        extracted.contains("npx @astrojs/upgrade") && extracted.contains("Done.]])"),
+        "nested markdown code fence must not truncate Luau long string: {extracted}"
+    );
+
+    let eq_response = "```lua\nreply([=[Code:\n```\nfoo\n```\n]=])\n```";
+    let eq_extracted = basis_runtime::extract_luau_block(eq_response).unwrap();
+    assert!(eq_extracted.contains("]=])"));
+
+    // Two genuine top-level ```lua blocks still fail with ProtocolError.
+    let two_blocks = "```lua\nput(\"a\", \"1\")\n```\n```lua\nput(\"b\", \"2\")\n```";
+    assert!(basis_runtime::extract_luau_block(two_blocks).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewport_does_not_duplicate_ephemeral_pins_in_recent_observed_cells() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+    let unique_marker = "UNIQUE_PAYLOAD_MARKER_987654321";
+    fs::write(workspace.join("data.txt"), unique_marker).unwrap();
+
+    let turn1 = r#"```lua
+local c = act("read_file", { path = "data.txt" })
+query({ pin = { c.id }, ephemeral = true })
+```"#;
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 40,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+    let llm = Arc::new(MockLlm::new(vec![(turn1, usage)]));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            projections_dir: None,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        llm,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        rt.step_turn().await.unwrap(),
+        StepOutcome::Continue { .. }
+    ));
+
+    let vp = rt.render_current_viewport().unwrap();
+    let occurrences = vp.dynamic_state.matches(unique_marker).count();
+    assert_eq!(
+        occurrences, 1,
+        "ephemerally pinned cell must render ONCE (not duplicated in Recent Observed / Stale Cells), got {occurrences} in:\n{}",
+        vp.dynamic_state
+    );
+    assert!(
+        !vp.dynamic_state.contains("### Recent Observed / Stale Cells"),
+        "empty Recent Observed / Stale Cells header should be omitted when all recent cells are already pinned"
     );
 }

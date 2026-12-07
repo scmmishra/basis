@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-use basis_core::{BudgetLimits, CapabilityKind, CapabilitySet, Cell, CellId, Provenance, Receipt};
+use basis_core::{CapabilityKind, CapabilitySet, Cell, CellId, Provenance, Receipt};
 use basis_store::{BasisStore, QueryFilter, StoreError};
 use mlua::{Lua, LuaSerdeExt, MultiValue, RegistryKey, Scope, Table, Value};
 
@@ -777,7 +777,7 @@ fn syscall_verify(
     Ok(res_tbl)
 }
 
-const KNOWN_SPAWN_KEYS: &[&str] = &["name", "prompt", "capabilities", "budget", "model"];
+const KNOWN_SPAWN_KEYS: &[&str] = &["name", "prompt", "capabilities", "model"];
 
 fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<Table, VmError> {
     validate_known_table_keys("spawn", &opts, KNOWN_SPAWN_KEYS)?;
@@ -795,20 +795,8 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
         &inherited,
     )?;
 
-    let explicit_budget = match opts.get::<Value>("budget").map_err(map_lua_err)? {
-        Value::Nil => None,
-        v => Some(
-            lua.from_value::<BudgetLimits>(v)
-                .map_err(|e| VmError::InvalidArgument {
-                    syscall: "spawn".to_owned(),
-                    detail: format!("invalid 'budget': {e}"),
-                })?,
-        ),
-    };
-    let req_budget = explicit_budget.unwrap_or_else(|| parent.budget().remaining());
-
     // Enforce strict attenuation against both the active timeline and turn principal ceiling.
-    let attenuated = parent.spawn_child(&name, &req_caps, req_budget)?;
+    let attenuated = parent.spawn_child(&name, &req_caps)?;
     let _ = c.turn_capabilities.attenuate(attenuated.capabilities())?;
 
     let prompt = opt_string_field("spawn", &opts, "prompt")?;
@@ -817,7 +805,6 @@ fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<
     let request = SpawnRequest {
         name: attenuated.name().to_owned(),
         capabilities: attenuated.capabilities().clone(),
-        budget: explicit_budget.map(|_| attenuated.budget().limits()),
         prompt,
         model,
     };

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use basis_core::{Budget, BudgetLimits, Timeline};
+use basis_core::Timeline;
 use basis_host::{BasisConfig, ShellSandboxMode};
 use basis_runtime::{
     default_interactive_capabilities, readonly_capabilities, AnthropicClient, AuditEntry, AuditLog,
@@ -113,15 +113,6 @@ fn print_usage() {
     );
 }
 
-fn default_session_budget() -> Budget {
-    Budget::new(BudgetLimits {
-        max_tokens: 500_000,
-        max_usd_cents: 1_000,
-        max_wall_secs: 3_600,
-        max_turns: 100,
-    })
-}
-
 fn cmd_init(cwd: &Path) -> Result<(), String> {
     let store_dir = cwd.join(".basis");
     let config_path = cwd.join("basis.toml");
@@ -136,12 +127,8 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
 
     let config = BasisConfig::load(&config_path)
         .map_err(|e| format!("failed to load basis.toml: {e}"))?;
-    let root_timeline = Timeline::root(
-        "main",
-        default_interactive_capabilities(&config),
-        default_session_budget(),
-    )
-    .map_err(|e| format!("failed to build root timeline: {e}"))?;
+    let root_timeline = Timeline::root("main", default_interactive_capabilities(&config))
+        .map_err(|e| format!("failed to build root timeline: {e}"))?;
 
     let _store = BasisStore::open_with_root(&store_dir, root_timeline)
         .map_err(|e| format!("failed to initialize .basis/ store: {e}"))?;
@@ -169,7 +156,7 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
         default_interactive_capabilities(&config)
     };
 
-    let root_timeline = Timeline::root("main", caps, default_session_budget())
+    let root_timeline = Timeline::root("main", caps)
         .map_err(|e| format!("failed to build root timeline: {e}"))?;
 
     let runtime_cfg = RuntimeConfig {
@@ -185,12 +172,11 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     let mut runtime = BasisRuntime::open(runtime_cfg, root_timeline, Arc::new(client))
         .map_err(|e| format!("failed to open Basis runtime: {e}"))?;
 
-    // Start each interactive CLI session on a fresh per-session budget while preserving
-    // cells, audit history, and updated `basis.toml` capabilities.
+    // Preserve cells, audit history, and updated `basis.toml` capabilities across sessions.
     if readonly {
         runtime.store_mut().set_ephemeral_mode(true);
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to prepare readonly session on main: {e}"))?;
     } else {
         runtime
@@ -198,7 +184,7 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
             .update_root_capabilities(default_interactive_capabilities(&config))
             .map_err(|e| format!("failed to refresh root capabilities from basis.toml: {e}"))?;
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to checkout main timeline: {e}"))?;
     }
 
@@ -267,7 +253,13 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
                         usd_cents,
                         audit_entry,
                     } => {
-                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        print_turn_stats(
+                            &audit_entry,
+                            usage,
+                            usd_cents,
+                            runtime.total_tokens(),
+                            runtime.total_usd_cents(),
+                        );
                         should_continue = true;
                         break;
                     }
@@ -280,7 +272,13 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
                         for msg in messages {
                             println!("\n{msg}");
                         }
-                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        print_turn_stats(
+                            &audit_entry,
+                            usage,
+                            usd_cents,
+                            runtime.total_tokens(),
+                            runtime.total_usd_cents(),
+                        );
                         should_continue = false;
                         break;
                     }
@@ -292,7 +290,13 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
                         ..
                     } => {
                         println!("\n[DONE] {summary}");
-                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        print_turn_stats(
+                            &audit_entry,
+                            usage,
+                            usd_cents,
+                            runtime.total_tokens(),
+                            runtime.total_usd_cents(),
+                        );
                         finished_session = true;
                         break;
                     }
@@ -304,7 +308,13 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
                         audit_entry,
                         ..
                     } => {
-                        print_turn_stats(&audit_entry, usage, usd_cents, runtime.budget());
+                        print_turn_stats(
+                            &audit_entry,
+                            usage,
+                            usd_cents,
+                            runtime.total_tokens(),
+                            runtime.total_usd_cents(),
+                        );
                         println!("\n[APPROVAL REQUIRED] action={action} args={args}");
                         print!("Approve this action? [y/N]: ");
                         io::stdout().flush().map_err(|e| e.to_string())?;
@@ -357,7 +367,7 @@ async fn cmd_tui(cwd: &Path, readonly: bool) -> Result<(), String> {
     } else {
         default_interactive_capabilities(&config)
     };
-    let root_timeline = Timeline::root("main", caps, default_session_budget())
+    let root_timeline = Timeline::root("main", caps)
         .map_err(|e| format!("failed to build root timeline: {e}"))?;
 
     let mut runtime = BasisRuntime::open(
@@ -378,7 +388,7 @@ async fn cmd_tui(cwd: &Path, readonly: bool) -> Result<(), String> {
     if readonly {
         runtime.store_mut().set_ephemeral_mode(true);
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to prepare readonly session on main: {e}"))?;
 
         let ro_caps = readonly_capabilities();
@@ -405,16 +415,22 @@ async fn cmd_tui(cwd: &Path, readonly: bool) -> Result<(), String> {
             .update_root_capabilities(default_interactive_capabilities(&config))
             .map_err(|e| format!("failed to refresh root capabilities from basis.toml: {e}"))?;
         runtime
-            .checkout_root(Some(default_session_budget()))
+            .checkout_root()
             .map_err(|e| format!("failed to checkout main timeline: {e}"))?;
     }
 
     basis_tui::run_tui(runtime).await
 }
 
-fn print_turn_stats(entry: &AuditEntry, usage: TokenUsage, usd_cents: u64, budget: &Budget) {
+fn print_turn_stats(
+    entry: &AuditEntry,
+    usage: TokenUsage,
+    usd_cents: u64,
+    total_tokens: u64,
+    total_usd_cents: u64,
+) {
     println!(
-        "[turn {} | timeline={} | in={} out={} cache_w={} cache_r={} | cost={}c | rem_tokens={}]",
+        "[turn {} | timeline={} | in={} out={} cache_w={} cache_r={} | cost={}c | total={} tok (${:.2})]",
         entry.turn,
         entry.timeline,
         usage.input_tokens,
@@ -422,7 +438,8 @@ fn print_turn_stats(entry: &AuditEntry, usage: TokenUsage, usd_cents: u64, budge
         usage.cache_creation_input_tokens,
         usage.cache_read_input_tokens,
         usd_cents,
-        budget.remaining_tokens()
+        total_tokens,
+        total_usd_cents as f64 / 100.0
     );
 }
 

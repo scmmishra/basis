@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use basis_core::{
-    BlobHash, Budget, BudgetLimits, BudgetSpend, CapabilitySet, Cell, CoreError, Hash, Provenance,
-    Receipt, Timeline,
+    BlobHash, CapabilitySet, Cell, CoreError, Hash, Provenance, Receipt, Timeline,
 };
 
 /// Deterministic SplitMix64 PRNG (zero external dependencies, reproducible across platforms).
@@ -23,14 +22,6 @@ impl Rng {
 
     fn usize(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound
-    }
-
-    fn range_u64(&mut self, max_inclusive: u64) -> u64 {
-        if max_inclusive == u64::MAX {
-            self.next_u64()
-        } else {
-            self.next_u64() % (max_inclusive + 1)
-        }
     }
 
     fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
@@ -268,68 +259,6 @@ fn capability_attenuation_forms_reflexive_transitive_partial_order() {
 }
 
 #[test]
-fn budget_attenuation_refinement_and_spend_bounds() {
-    let mut rng = Rng::new(0xBA51_5000_0003);
-
-    for _ in 0..500 {
-        let parent_limits = BudgetLimits {
-            max_tokens: rng.range_u64(50_000),
-            max_usd_cents: rng.range_u64(1_000),
-            max_wall_secs: rng.range_u64(3_600),
-            max_turns: rng.range_u64(100),
-        };
-        let mut parent = Budget::new(parent_limits);
-
-        let initial_spend = BudgetSpend {
-            tokens: rng.range_u64(parent_limits.max_tokens),
-            usd_cents: rng.range_u64(parent_limits.max_usd_cents),
-            wall_secs: rng.range_u64(parent_limits.max_wall_secs),
-            turns: rng.range_u64(parent_limits.max_turns),
-        };
-        parent.record_spend(initial_spend).unwrap();
-
-        let rem = parent.remaining();
-        let child_req = BudgetLimits {
-            max_tokens: rng.range_u64(rem.max_tokens),
-            max_usd_cents: rng.range_u64(rem.max_usd_cents),
-            max_wall_secs: rng.range_u64(rem.max_wall_secs),
-            max_turns: rng.range_u64(rem.max_turns),
-        };
-
-        let mut child = parent.sub_budget(child_req).unwrap();
-        assert!(child.max_tokens() <= rem.max_tokens);
-        assert!(child.max_usd_cents() <= rem.max_usd_cents);
-        assert!(child.max_wall_secs() <= rem.max_wall_secs);
-        assert!(child.max_turns() <= rem.max_turns);
-
-        // Any valid spend within child never exceeds parent's remaining budget.
-        let child_spend = BudgetSpend {
-            tokens: rng.range_u64(child.max_tokens()),
-            usd_cents: rng.range_u64(child.max_usd_cents()),
-            wall_secs: rng.range_u64(child.max_wall_secs()),
-            turns: rng.range_u64(child.max_turns()),
-        };
-        child.record_spend(child_spend).unwrap();
-        assert!(child.spent_tokens() <= rem.max_tokens);
-        assert!(child.spent_usd_cents() <= rem.max_usd_cents);
-        assert!(child.spent_wall_secs() <= rem.max_wall_secs);
-        assert!(child.spent_turns() <= rem.max_turns);
-
-        // Requesting +1 on tokens above parent remaining must always fail.
-        if rem.max_tokens < u64::MAX {
-            let over = BudgetLimits {
-                max_tokens: rem.max_tokens + 1,
-                ..rem
-            };
-            assert!(matches!(
-                parent.sub_budget(over),
-                Err(CoreError::BudgetAttenuationExceeded { .. })
-            ));
-        }
-    }
-}
-
-#[test]
 fn cell_and_timeline_illegal_states_are_unrepresentable() {
     let payload = BlobHash::of_bytes(b"state-machine-proof");
 
@@ -382,16 +311,14 @@ fn cell_and_timeline_illegal_states_are_unrepresentable() {
     let self_parent_json = serde_json::json!({
         "name": "main",
         "parent": "main",
-        "capabilities": CapabilitySet::empty(),
-        "budget": Budget::new(BudgetLimits::default())
+        "capabilities": CapabilitySet::empty()
     });
     assert!(serde_json::from_value::<Timeline>(self_parent_json).is_err());
 
     let empty_name_json = serde_json::json!({
         "name": "   ",
         "parent": null,
-        "capabilities": CapabilitySet::empty(),
-        "budget": Budget::new(BudgetLimits::default())
+        "capabilities": CapabilitySet::empty()
     });
     assert!(serde_json::from_value::<Timeline>(empty_name_json).is_err());
 
@@ -402,8 +329,7 @@ fn cell_and_timeline_illegal_states_are_unrepresentable() {
     let bad_caps_json = serde_json::json!({
         "name": "main",
         "parent": null,
-        "capabilities": bad_glob_caps,
-        "budget": Budget::new(BudgetLimits::default())
+        "capabilities": bad_glob_caps
     });
     assert!(serde_json::from_value::<Timeline>(bad_caps_json).is_err());
 

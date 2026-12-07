@@ -3,9 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{
-    Budget, BudgetLimits, CapabilityKind, CapabilitySet, Hash, Provenance, Timeline,
-};
+use basis_core::{CapabilityKind, CapabilitySet, Hash, Provenance, Timeline};
 use basis_store::{BasisStore, QueryFilter};
 use basis_vm::{
     ActionRequest, BasisVm, HostCallbacks, UnsupportedSpawnHandler, VmError,
@@ -532,17 +530,7 @@ fn end_to_end_luau_turn_reads_edits_and_verifies_with_hash_pinned_oracle() {
     let mut cfg = BasisConfig::default();
     cfg.oracles.insert("test_oracle".to_owned(), oracle_cfg);
 
-    let root_timeline = Timeline::root(
-        "main",
-        full_caps(),
-        Budget::new(BudgetLimits {
-            max_tokens: 100_000,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns: 20,
-        }),
-    )
-    .unwrap();
+    let root_timeline = Timeline::root("main", full_caps()).unwrap();
     let mut store = BasisStore::open_with_root(store_tmp.path(), root_timeline).unwrap();
 
     let overlays = Arc::new(Mutex::new(

@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use basis_core::{Budget, BudgetLimits, CapabilitySet, Timeline};
+use basis_core::{CapabilitySet, Timeline};
 use basis_host::{BasisConfig, OverlayManager, ShellSandboxMode};
 use basis_runtime::{
     BasisRuntime, LlmClient, LlmResponse, RenderedViewport, RuntimeConfig, RuntimeError,
@@ -19,7 +19,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], _max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -29,12 +29,6 @@ fn root_timeline(verbs: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }
@@ -295,31 +289,18 @@ async fn parallel_spawn_reserves_budget_prevents_overspend_and_refunds_remainder
     fs::write(ws_dir.path().join("a.txt"), "payload-A").unwrap();
     fs::write(ws_dir.path().join("b.txt"), "payload-B").unwrap();
 
-    // Parent starts with max_tokens = 10_000, max_turns = 5.
-    // After Turn 1 LLM spend (400 tokens, 1 turn), remaining = 9_600 tokens, 4 turns.
-    // Sibling A reserves 5_000 tokens (rem = 4_600).
-    // Sibling B reserves 4_000 tokens (rem = 600).
-    // Sibling C asks for 1_000 tokens -> MUST FAIL up front (BudgetAttenuationExceeded)!
-    // await_all(a, b) runs A & B concurrently, each spends only 400 tokens, and refunds 8_200!
+    // Parallel `spawn()` siblings run concurrently without requiring budget boilerplate
+    // and aggregate their spend into the parent runtime's cumulative token telemetry.
     let parent_script = r#"
 ```lua
 local a = spawn({
     name = "worker-a",
     prompt = "read a",
-    budget = { max_tokens = 5000, max_usd_cents = 100, max_wall_secs = 60, max_turns = 1 },
 })
 local b = spawn({
     name = "worker-b",
     prompt = "read b",
-    budget = { max_tokens = 4000, max_usd_cents = 100, max_wall_secs = 60, max_turns = 1 },
 })
-local ok_c, err_c = pcall(spawn, {
-    name = "worker-c-oversubscribe",
-    prompt = "should fail",
-    budget = { max_tokens = 1000, max_usd_cents = 10, max_wall_secs = 10, max_turns = 1 },
-})
-assert(not ok_c, "3rd sibling must be rejected when parallel reservations exhaust remaining budget")
-assert(string.find(tostring(err_c), "budget", 1, true) ~= nil)
 
 local res_a, res_b = await_all(a, b)
 assert(res_a.value == "done-A")
@@ -372,11 +353,8 @@ done("done-B")
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // Total actual spend = 3 turns * 400 tokens = 1200 tokens; unspent 7_800 of the 9_000 reserved
-    // was refunded back to parent!
-    assert_eq!(runtime.budget().spent_turns(), 3);
-    assert_eq!(runtime.budget().spent_tokens(), 1_200);
-    assert_eq!(runtime.budget().remaining_tokens(), 8_800);
+    // Total cumulative spend = 3 turns (parent + worker-a + worker-b) * 400 tokens = 1200 tokens.
+    assert_eq!(runtime.total_tokens(), 1_200);
 }
 
 // ---------------------------------------------------------------------------

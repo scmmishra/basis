@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use basis_core::{BlobHash, Budget, BudgetLimits, CapabilitySet, Hash, Provenance, Timeline};
+use basis_core::{BlobHash, CapabilitySet, Hash, Provenance, Timeline};
 use basis_host::{BasisConfig, OracleConfig, ShellSandboxMode};
 use basis_runtime::{
     readonly_capabilities, AuditOutcomeSummary, BasisRuntime, LlmClient, LlmResponse,
@@ -34,7 +34,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn root_timeline(verbs: &[&str], oracles: &[&str], max_tokens: u64, max_turns: u64) -> Timeline {
+fn root_timeline(verbs: &[&str], oracles: &[&str], _max_tokens: u64, _max_turns: u64) -> Timeline {
     Timeline::root(
         "main",
         CapabilitySet {
@@ -44,12 +44,6 @@ fn root_timeline(verbs: &[&str], oracles: &[&str], max_tokens: u64, max_turns: u
             network_hosts: set(&[]),
             max_fork_depth: 4,
         },
-        Budget::new(BudgetLimits {
-            max_tokens,
-            max_usd_cents: 500,
-            max_wall_secs: 600,
-            max_turns,
-        }),
     )
     .unwrap()
 }

@@ -40,7 +40,7 @@ fn sample_summary() -> ViewportSummary {
         turn: 4,
         total_usd_cents: 5,
         cache_hit_pct: Some(78),
-        remaining_tokens: 494_000,
+        total_tokens: 6_000,
         pinned_tokens: 1_400,
         viewport_token_budget: 8_000,
         is_overflow: false,
@@ -187,7 +187,7 @@ fn layout_75_25_renders_main_stream_and_ambient_rail_at_120x40() {
     assert!(right_col.contains("│"));
     assert!(right_col.contains("main · rw"));
     assert!(right_col.contains("turn 4 · $0.05"));
-    assert!(right_col.contains("cache 78% · 494k left"));
+    assert!(right_col.contains("cache 78% · 6k tok"));
     assert!(right_col.contains("PINS (1.4k / 8k)"));
     assert!(right_col.contains("● file:src/graph.rs"));
     assert!(right_col.contains("! claim:config"));
