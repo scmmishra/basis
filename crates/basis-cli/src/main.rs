@@ -39,6 +39,7 @@ network = false
 [[actions.shell.rules]]
 match = [
   "ls", "rg", "grep", "find", "cat", "head", "tail", "wc", "pwd", "which",
+  "echo", "printf", "true", "false", "sort", "uniq", "cut", "tr",
   "git status", "git diff", "git log", "git branch", "git show",
 ]
 approval = "auto"

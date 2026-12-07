@@ -228,6 +228,77 @@ fn pipelines_chains_and_harmless_stderr_redirects() {
             network: false,
         }
     );
+
+    // Chained network pipelines (e.g. `npm view ... | head && npm view ... | tail`) must
+    // evaluate each `|` pipeline independently instead of flattening `tail`/`head` into the chain!
+    assert_eq!(
+        evaluate_shell_policy(
+            &cfg,
+            "npm view astro | head -n 5 && npm view astro@4 | tail -n 3"
+        ),
+        ShellPolicyDecision {
+            approval: ApprovalPolicy::Auto,
+            network: true,
+        }
+    );
+
+    // Exact live regression: `npm view ... 2>&1; echo '---'; npm view ... 2>&1 | tail -n 3`.
+    // Even without `echo` in `auto` rules, approving `[y]` must keep `network = true` so npm doesn't hang offline!
+    assert_eq!(
+        evaluate_shell_policy(
+            &cfg,
+            "npm view astro dist-tags.latest 2>&1; echo '---'; npm view astro@4 version --json 2>&1 | tail -n 3"
+        ),
+        ShellPolicyDecision {
+            approval: ApprovalPolicy::Human,
+            network: true,
+        }
+    );
+
+    // With `echo` in the read-only `auto` rule, the entire chained lookup runs `(Auto, network = true)`.
+    let cfg_with_echo = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+approval = "human"
+network = false
+
+[[actions.shell.rules]]
+match = ["echo", "printf", "head", "tail", "ls"]
+approval = "auto"
+
+[[actions.shell.rules]]
+match = ["npm view"]
+approval = "auto"
+network = true
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_shell_policy(
+            &cfg_with_echo,
+            "npm view astro dist-tags.latest 2>&1; echo '---'; npm view astro@4 version --json 2>&1 | tail -n 3"
+        ),
+        ShellPolicyDecision {
+            approval: ApprovalPolicy::Auto,
+            network: true,
+        }
+    );
+    // Pure echo chain alone must stay offline (`network = false`).
+    assert_eq!(
+        evaluate_shell_policy(&cfg_with_echo, "echo a; echo b"),
+        ShellPolicyDecision {
+            approval: ApprovalPolicy::Auto,
+            network: false,
+        }
+    );
+    // Non-neutral offline command (`ls`) chained with `npm view` still stays offline.
+    assert_eq!(
+        evaluate_shell_policy(&cfg_with_echo, "npm view astro | head -n 5; ls"),
+        ShellPolicyDecision {
+            approval: ApprovalPolicy::Auto,
+            network: false,
+        }
+    );
 }
 
 #[test]

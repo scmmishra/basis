@@ -18,6 +18,10 @@ const WRAPPER_COMMANDS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "eval", "exec", "env", "command", "xargs",
 ];
 
+/// Strictly non-I/O stdout/no-op commands that act as harmless delimiters between
+/// chained network commands (e.g. `npm view a; echo '---'; npm view b | tail -n 3`).
+const NETWORK_NEUTRAL_SEPARATORS: &[&str] = &["echo", "printf", "true", "false"];
+
 const FIND_EXEC_GADGETS: &[&str] = &[
     "-exec",
     "-execdir",
@@ -53,29 +57,36 @@ pub fn evaluate_shell_policy(config: &BasisConfig, command: &str) -> ShellPolicy
         return fallback;
     }
 
-    let Some(parsed) = parse_shell_segments(command) else {
+    let Some(parsed) = parse_shell_pipelines(command) else {
         return fallback;
     };
 
-    let mut decisions = Vec::with_capacity(parsed.segments.len());
-    for argv in &parsed.segments {
-        let mut decision = match_segment(argv, rules, fallback);
-        if decision.approval == ApprovalPolicy::Auto {
-            decision = apply_execution_gadget_guard(argv, decision);
+    let mut pipeline_decisions = Vec::with_capacity(parsed.pipelines.len());
+    for pipeline in &parsed.pipelines {
+        let mut seg_decisions = Vec::with_capacity(pipeline.len());
+        for argv in pipeline {
+            let mut decision = match_segment(argv, rules, fallback);
+            if decision.approval == ApprovalPolicy::Auto {
+                decision = apply_execution_gadget_guard(argv, decision);
+            }
+            seg_decisions.push(decision);
         }
-        decisions.push(decision);
+        let pipe_dec = combine_pipeline_decisions(&seg_decisions);
+        let neutral_sep = is_network_neutral_separator(pipeline, pipe_dec.approval);
+        pipeline_decisions.push((pipe_dec, neutral_sep));
     }
 
-    combine_segment_decisions(&decisions, parsed.has_chain)
+    combine_chain_decisions(&pipeline_decisions)
 }
 
 #[derive(Debug)]
 struct ParsedCommand {
-    segments: Vec<Vec<String>>,
-    has_chain: bool,
+    /// Pipelines joined by chain separators (`&&`, `||`, `;`, `\n`).
+    /// Each pipeline is a sequence of `argv` segments joined by `|`.
+    pipelines: Vec<Vec<Vec<String>>>,
 }
 
-fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
+fn parse_shell_pipelines(raw: &str) -> Option<ParsedCommand> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -85,14 +96,14 @@ fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
     let len = chars.len();
     let mut i = 0usize;
 
-    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut pipelines: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut current_pipe: Vec<Vec<String>> = Vec::new();
     let mut current_seg: Vec<String> = Vec::new();
     let mut current_tok = String::new();
     let mut tok_started = false;
     let mut tok_quoted = false;
     let mut in_single = false;
     let mut in_double = false;
-    let mut has_chain = false;
 
     while i < len {
         let ch = chars[i];
@@ -211,9 +222,9 @@ fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
                 if current_seg.is_empty() {
                     return None;
                 }
-                segments.push(std::mem::take(&mut current_seg));
+                current_pipe.push(std::mem::take(&mut current_seg));
                 if chars.get(i + 1) == Some(&'|') {
-                    has_chain = true;
+                    pipelines.push(std::mem::take(&mut current_pipe));
                     i += 2;
                 } else {
                     i += 1;
@@ -231,8 +242,8 @@ fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
                 if current_seg.is_empty() {
                     return None;
                 }
-                segments.push(std::mem::take(&mut current_seg));
-                has_chain = true;
+                current_pipe.push(std::mem::take(&mut current_seg));
+                pipelines.push(std::mem::take(&mut current_pipe));
                 i += 2;
             }
             ';' | '\n' => {
@@ -244,8 +255,8 @@ fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
                 if current_seg.is_empty() {
                     return None;
                 }
-                segments.push(std::mem::take(&mut current_seg));
-                has_chain = true;
+                current_pipe.push(std::mem::take(&mut current_seg));
+                pipelines.push(std::mem::take(&mut current_pipe));
                 i += 1;
             }
             _ => {
@@ -265,24 +276,24 @@ fn parse_shell_segments(raw: &str) -> Option<ParsedCommand> {
     if current_seg.is_empty() {
         return None;
     }
-    segments.push(current_seg);
+    current_pipe.push(current_seg);
+    pipelines.push(current_pipe);
 
     // Validate every segment's argv[0]: reject inline env assignments and shell wrappers.
-    for seg in &segments {
-        let first = seg.first()?;
-        if first.is_empty() || first.contains('=') {
-            return None;
-        }
-        let cmd_name = command_basename(first);
-        if WRAPPER_COMMANDS.contains(&cmd_name) {
-            return None;
+    for pipe in &pipelines {
+        for seg in pipe {
+            let first = seg.first()?;
+            if first.is_empty() || first.contains('=') {
+                return None;
+            }
+            let cmd_name = command_basename(first);
+            if WRAPPER_COMMANDS.contains(&cmd_name) {
+                return None;
+            }
         }
     }
 
-    Some(ParsedCommand {
-        segments,
-        has_chain,
-    })
+    Some(ParsedCommand { pipelines })
 }
 
 fn match_literal_at(chars: &[char], start: usize, literal: &str) -> Option<usize> {
@@ -516,10 +527,16 @@ fn is_safe_http_read_method(method: Option<&str>) -> bool {
     }
 }
 
-fn combine_segment_decisions(
-    decisions: &[ShellPolicyDecision],
-    has_chain: bool,
-) -> ShellPolicyDecision {
+fn is_network_neutral_separator(pipeline: &[Vec<String>], approval: ApprovalPolicy) -> bool {
+    if approval == ApprovalPolicy::Deny || pipeline.len() != 1 {
+        return false;
+    }
+    pipeline[0]
+        .first()
+        .is_some_and(|argv0| NETWORK_NEUTRAL_SEPARATORS.contains(&command_basename(argv0)))
+}
+
+fn combine_pipeline_decisions(decisions: &[ShellPolicyDecision]) -> ShellPolicyDecision {
     let approval = if decisions.iter().any(|d| d.approval == ApprovalPolicy::Deny) {
         ApprovalPolicy::Deny
     } else if decisions
@@ -531,14 +548,39 @@ fn combine_segment_decisions(
         ApprovalPolicy::Auto
     };
 
-    let network = if has_chain {
-        !decisions.is_empty() && decisions.iter().all(|d| d.network)
+    let any_net = decisions.iter().any(|d| d.network);
+    let all_auto_or_net = decisions
+        .iter()
+        .all(|d| d.approval == ApprovalPolicy::Auto || d.network);
+    let network = any_net && all_auto_or_net;
+
+    ShellPolicyDecision { approval, network }
+}
+
+fn combine_chain_decisions(pipelines: &[(ShellPolicyDecision, bool)]) -> ShellPolicyDecision {
+    let approval = if pipelines
+        .iter()
+        .any(|(d, _)| d.approval == ApprovalPolicy::Deny)
+    {
+        ApprovalPolicy::Deny
+    } else if pipelines
+        .iter()
+        .any(|(d, _)| d.approval == ApprovalPolicy::Human)
+    {
+        ApprovalPolicy::Human
     } else {
-        let any_net = decisions.iter().any(|d| d.network);
-        let all_auto_or_net = decisions
+        ApprovalPolicy::Auto
+    };
+
+    let network = if pipelines.len() <= 1 {
+        pipelines.first().is_some_and(|(d, _)| d.network)
+    } else {
+        let any_net = pipelines.iter().any(|(d, _)| d.network);
+        let all_non_neutral_net = pipelines
             .iter()
-            .all(|d| d.approval == ApprovalPolicy::Auto || d.network);
-        any_net && all_auto_or_net
+            .filter(|(_, is_neutral)| !*is_neutral)
+            .all(|(d, _)| d.network);
+        any_net && all_non_neutral_net
     };
 
     ShellPolicyDecision { approval, network }
