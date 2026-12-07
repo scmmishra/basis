@@ -9,7 +9,7 @@ pub mod ui;
 
 pub use composer::Composer;
 pub use markdown::{render_code_block, render_markdown};
-pub use runner::run_tui;
+pub use runner::{dispatch_local_action, run_tui, trigger_panic_hook_test};
 pub use state::{
     format_compact_syscall, format_compact_tokens, format_usd_cents, AppState, InlinePinEntry,
     PendingUiApproval, StreamItem, UiAction, RAIL_COLLAPSE_WIDTH,

@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 
 use basis_core::{Budget, Cell, CellId, Hash, Provenance};
 use basis_store::{BasisStore, QueryFilter};
+use serde::{Deserialize, Serialize};
 
 use crate::RuntimeError;
 
@@ -46,12 +47,16 @@ pub const DEFAULT_MAX_PINNED_CELL_TOKENS: usize = 4_000;
 /// Tracks active pinned lenses (key-based auto-resolving pins, explicit persistent `CellId`
 /// pins, and 1-turn ephemeral pins) along with the turn each pin was added so the Viewport
 /// can report cell age and expire ephemeral pins automatically.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ViewportState {
+    #[serde(default)]
     pinned_keys: BTreeMap<String, u64>,
+    #[serde(default)]
     pinned_ids: BTreeMap<CellId, u64>,
+    #[serde(default)]
     ephemeral_ids: BTreeMap<CellId, u64>,
     /// Tracks cell creation/observation order by turn so key-based pins resolve to the latest cell.
+    #[serde(default)]
     key_latest: BTreeMap<String, CellId>,
 }
 

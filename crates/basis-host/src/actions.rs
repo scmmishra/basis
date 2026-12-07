@@ -197,7 +197,27 @@ impl HostActionDriver {
 
         let raw_bytes = fs::read(&resolved.absolute)?;
         let file_hash = Hash::of(&raw_bytes);
-        let full_text = String::from_utf8_lossy(&raw_bytes);
+
+        let full_text = match std::str::from_utf8(&raw_bytes) {
+            Ok(text) if !raw_bytes.contains(&0) => text,
+            _ => {
+                const HEX_PREVIEW_LIMIT: usize = 64;
+                let preview_len = raw_bytes.len().min(HEX_PREVIEW_LIMIT);
+                let hex_preview = format_hex(&raw_bytes[..preview_len]);
+                let payload = serde_json::to_vec(&json!({
+                    "path": resolved.relative_posix,
+                    "binary": true,
+                    "bytes": raw_bytes.len(),
+                    "hex_preview": hex_preview,
+                    "blake3": file_hash.to_hex(),
+                }))?;
+                return Ok(ActionOutput {
+                    key: Some(format!("file:{}", resolved.relative_posix)),
+                    payload,
+                });
+            }
+        };
+
         let lines: Vec<&str> = full_text.lines().collect();
         let total_lines = lines.len();
 
@@ -212,10 +232,12 @@ impl HostActionDriver {
             lines[start_idx..end_idx].join("\n")
         };
 
+        let slice_hash = Hash::of(sliced.as_bytes());
         let payload = serde_json::to_vec(&json!({
             "path": resolved.relative_posix,
             "content": sliced,
             "blake3": file_hash.to_hex(),
+            "slice_blake3": slice_hash.to_hex(),
             "total_lines": total_lines,
             "offset": offset.unwrap_or(1),
             "limit": limit,
@@ -251,15 +273,20 @@ impl HostActionDriver {
         }
 
         let bytes = content.as_bytes();
-        atomic_write_file(&resolved.absolute, bytes)?;
         let file_hash = Hash::of(bytes);
+        let unchanged = fs::read(&resolved.absolute)
+            .ok()
+            .is_some_and(|existing| existing == bytes);
 
-        self.mutations.push(FileMutation {
-            timeline,
-            relative_path: resolved.relative_posix.clone(),
-            new_content: bytes.to_vec(),
-            blake3: file_hash,
-        });
+        if !unchanged {
+            atomic_write_file(&resolved.absolute, bytes)?;
+            self.mutations.push(FileMutation {
+                timeline,
+                relative_path: resolved.relative_posix.clone(),
+                new_content: bytes.to_vec(),
+                blake3: file_hash,
+            });
+        }
 
         let payload = serde_json::to_vec(&json!({
             "path": resolved.relative_posix,
@@ -330,15 +357,17 @@ impl HostActionDriver {
         };
 
         let bytes = updated.as_bytes();
-        atomic_write_file(&resolved.absolute, bytes)?;
         let file_hash = Hash::of(bytes);
 
-        self.mutations.push(FileMutation {
-            timeline,
-            relative_path: resolved.relative_posix.clone(),
-            new_content: bytes.to_vec(),
-            blake3: file_hash,
-        });
+        if bytes != existing.as_bytes() {
+            atomic_write_file(&resolved.absolute, bytes)?;
+            self.mutations.push(FileMutation {
+                timeline,
+                relative_path: resolved.relative_posix.clone(),
+                new_content: bytes.to_vec(),
+                blake3: file_hash,
+            });
+        }
 
         let payload = serde_json::to_vec(&json!({
             "path": resolved.relative_posix,
@@ -779,6 +808,11 @@ pub fn apply_file_mutations(
             }
             match cell.provenance() {
                 Provenance::Observed => {
+                    if let Ok(existing_blob) = store.read_blob(cell.payload_ref()) {
+                        if extract_observed_blake3(&existing_blob) == Some(m.blake3) {
+                            continue;
+                        }
+                    }
                     let (_, stale_deps) = store.update_observed(cell.id(), &m.new_content)?;
                     invalidated.extend(stale_deps);
                 }
@@ -791,6 +825,27 @@ pub fn apply_file_mutations(
         }
     }
     Ok(invalidated)
+}
+
+fn extract_observed_blake3(stored_blob: &[u8]) -> Option<Hash> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(stored_blob) {
+        if let Some(hex) = val.get("blake3").and_then(serde_json::Value::as_str) {
+            if let Ok(parsed) = hex.parse::<Hash>() {
+                return Some(parsed);
+            }
+        }
+    }
+    Some(Hash::of(stored_blob))
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn require_str_arg<'a>(args: &'a serde_json::Value, field: &str) -> Result<&'a str, HostError> {

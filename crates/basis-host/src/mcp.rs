@@ -38,6 +38,7 @@ pub struct McpClient {
     lines_rx: Receiver<Result<String, String>>,
     next_id: u64,
     timeout: Duration,
+    healthy: bool,
 }
 
 impl McpClient {
@@ -61,18 +62,37 @@ impl McpClient {
             cmd.env(k, resolved);
         }
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the MCP server
+            // and any grandchildren in a dedicated process group so Drop can reap the tree.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
+
         let mut child = cmd.spawn().map_err(|e| {
             HostError::McpError(format!(
                 "failed to spawn MCP server '{server_name}' ({program}): {e}"
             ))
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| {
-            HostError::McpError(format!("MCP server '{server_name}' stdin unavailable"))
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            HostError::McpError(format!("MCP server '{server_name}' stdout unavailable"))
-        })?;
+        let Some(stdin) = child.stdin.take() else {
+            kill_and_reap_child(&mut child);
+            return Err(HostError::McpError(format!(
+                "MCP server '{server_name}' stdin unavailable"
+            )));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_reap_child(&mut child);
+            return Err(HostError::McpError(format!(
+                "MCP server '{server_name}' stdout unavailable"
+            )));
+        };
 
         let (tx, rx) = mpsc::channel::<Result<String, String>>();
         thread::spawn(move || {
@@ -103,6 +123,7 @@ impl McpClient {
             lines_rx: rx,
             next_id: 1,
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
+            healthy: true,
         };
 
         // JSON-RPC 2.0 MCP handshake: initialize -> notifications/initialized
@@ -166,6 +187,12 @@ impl McpClient {
         Ok(result)
     }
 
+    /// Returns `true` if the underlying stdio transport has not suffered a fatal error or timeout.
+    #[must_use]
+    pub const fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
     fn notify(&mut self, method: &str, params: Value) -> Result<(), HostError> {
         let msg = json!({
             "jsonrpc": "2.0",
@@ -174,18 +201,21 @@ impl McpClient {
         });
         let mut line = serde_json::to_string(&msg)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).map_err(|e| {
-            HostError::McpError(format!(
+        if let Err(e) = self.stdin.write_all(line.as_bytes()) {
+            self.healthy = false;
+            return Err(HostError::McpError(format!(
                 "failed writing JSON-RPC notification to '{}': {e}",
                 self.server_name
-            ))
-        })?;
-        self.stdin.flush().map_err(|e| {
-            HostError::McpError(format!(
+            )));
+        }
+        if let Err(e) = self.stdin.flush() {
+            self.healthy = false;
+            return Err(HostError::McpError(format!(
                 "failed flushing JSON-RPC notification to '{}': {e}",
                 self.server_name
-            ))
-        })
+            )));
+        }
+        Ok(())
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value, HostError> {
@@ -200,23 +230,26 @@ impl McpClient {
         });
         let mut line = serde_json::to_string(&msg)?;
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).map_err(|e| {
-            HostError::McpError(format!(
+        if let Err(e) = self.stdin.write_all(line.as_bytes()) {
+            self.healthy = false;
+            return Err(HostError::McpError(format!(
                 "failed writing JSON-RPC request '{method}' to '{}': {e}",
                 self.server_name
-            ))
-        })?;
-        self.stdin.flush().map_err(|e| {
-            HostError::McpError(format!(
+            )));
+        }
+        if let Err(e) = self.stdin.flush() {
+            self.healthy = false;
+            return Err(HostError::McpError(format!(
                 "failed flushing JSON-RPC request '{method}' to '{}': {e}",
                 self.server_name
-            ))
-        })?;
+            )));
+        }
 
         let deadline = Instant::now() + self.timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.healthy = false;
                 return Err(HostError::CommandTimeout {
                     command: format!("mcp://{}/{method}", self.server_name),
                     timeout_secs: self.timeout.as_secs(),
@@ -226,18 +259,21 @@ impl McpClient {
             let raw = match self.lines_rx.recv_timeout(remaining) {
                 Ok(Ok(line)) => line,
                 Ok(Err(io_err)) => {
+                    self.healthy = false;
                     return Err(HostError::McpError(format!(
                         "I/O error reading from MCP server '{}': {io_err}",
                         self.server_name
                     )));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.healthy = false;
                     return Err(HostError::CommandTimeout {
                         command: format!("mcp://{}/{method}", self.server_name),
                         timeout_secs: self.timeout.as_secs(),
                     });
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.healthy = false;
                     return Err(HostError::McpError(format!(
                         "MCP server '{}' closed stdout before responding to '{method}'",
                         self.server_name
@@ -245,12 +281,16 @@ impl McpClient {
                 }
             };
 
-            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
-                HostError::McpError(format!(
-                    "invalid JSON-RPC response from MCP server '{}': {e}",
-                    self.server_name
-                ))
-            })?;
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.healthy = false;
+                    return Err(HostError::McpError(format!(
+                        "invalid JSON-RPC response from MCP server '{}': {e}",
+                        self.server_name
+                    )));
+                }
+            };
 
             // Skip unsolicited JSON-RPC notifications (no matching "id").
             let Some(resp_id) = parsed.get("id").and_then(Value::as_u64) else {
@@ -274,9 +314,24 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_and_reap_child(&mut self.child);
     }
+}
+
+fn kill_and_reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+            if pgid > 0 {
+                // SAFETY: sending SIGKILL to the child's isolated process group `-pgid`.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Manages lazily-connected stdio MCP servers and caches their discovered tool schemas.
@@ -318,9 +373,19 @@ impl McpManager {
         if let Some(cached) = self.tool_cache.get(server) {
             return Ok(cached.clone());
         }
-        let tools = self.client_mut(server)?.list_tools()?;
-        self.tool_cache.insert(server.to_owned(), tools.clone());
-        Ok(tools)
+        let res = self.client_mut(server)?.list_tools();
+        match res {
+            Ok(tools) => {
+                self.tool_cache.insert(server.to_owned(), tools.clone());
+                Ok(tools)
+            }
+            Err(err) => {
+                if self.clients.get(server).is_some_and(|c| !c.is_healthy()) {
+                    self.clients.remove(server);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Invokes `tool` on `server` over JSON-RPC 2.0 stdio.
@@ -330,7 +395,11 @@ impl McpManager {
         tool: &str,
         arguments: Value,
     ) -> Result<Value, HostError> {
-        self.client_mut(server)?.call_tool(tool, arguments)
+        let res = self.client_mut(server)?.call_tool(tool, arguments);
+        if res.is_err() && self.clients.get(server).is_some_and(|c| !c.is_healthy()) {
+            self.clients.remove(server);
+        }
+        res
     }
 }
 

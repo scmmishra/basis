@@ -38,6 +38,9 @@ async fn launch() -> Result<(), String> {
         println!("Usage: basis-tui [--readonly]");
         return Ok(());
     }
+    if std::env::var("BASIS_TUI_TEST_PANIC").as_deref() == Ok("1") {
+        return basis_tui::trigger_panic_hook_test();
+    }
     let readonly = args.iter().any(|a| a == "--readonly");
 
     let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;

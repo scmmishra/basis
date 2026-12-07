@@ -93,6 +93,43 @@ pub(crate) fn plan_merge(
 
     let branch_only_set: BTreeSet<CellId> = branch_only_ids.iter().copied().collect();
 
+    // Step 1b: Detect 3-way logical-key conflicts where both parent and branch wrote
+    // distinct non-Stale payloads to the same logical key since fork.
+    let mut parent_changed_by_key: BTreeMap<&str, Vec<&Cell>> = BTreeMap::new();
+    for (&pid, &parent_hash) in parent_snapshot {
+        if base_snapshot.get(&pid) != Some(&parent_hash) {
+            if let Some(p_cell) = parent_cells.get(&pid) {
+                if p_cell.provenance() != Provenance::Stale {
+                    if let Some(key) = p_cell.key() {
+                        parent_changed_by_key.entry(key).or_default().push(p_cell);
+                    }
+                }
+            }
+        }
+    }
+    for &cid in &branch_only_ids {
+        if let Some(b_cell) = branch_cells.get(&cid) {
+            if b_cell.provenance() == Provenance::Stale {
+                continue;
+            }
+            if let Some(key) = b_cell.key() {
+                if let Some(parent_changed) = parent_changed_by_key.get(key) {
+                    if let Some(conflicting) = parent_changed.iter().find(|p| {
+                        p.id() != cid && p.payload_ref() != b_cell.payload_ref()
+                    }) {
+                        return Err(StoreError::MergeGateFailed {
+                            branch: branch_name.to_owned(),
+                            reason: format!(
+                                "3-way conflict on key '{key}': modified on both branch '{branch_name}' (cell {cid}) and parent '{parent_name}' (cell {}) since fork",
+                                conflicting.id()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Step 2: Validate every branch-only cell against staleness & dependency gates.
     for &cid in &branch_only_ids {
         let cell = branch_cells

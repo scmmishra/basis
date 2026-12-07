@@ -169,6 +169,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             .projections_dir
             .unwrap_or_else(|| runtime_cfg.store_root.join("projections"));
         let projection_rules = load_projection_rules(&projections_dir)?;
+        let viewport = load_persisted_viewport_state(&runtime_cfg.store_root)?;
 
         Ok(Self {
             llm,
@@ -185,7 +186,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             file_fingerprints: BTreeMap::new(),
             vm: BasisVm::new(runtime_cfg.vm_config),
             budget,
-            viewport: ViewportState::default(),
+            viewport,
             audit_log,
             turn_number: existing_turns,
             cumulative_input_tokens,
@@ -349,7 +350,17 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 removed = true;
             }
         }
+        if removed {
+            self.persist_viewport_state()?;
+        }
         Ok(removed)
+    }
+
+    fn persist_viewport_state(&self) -> Result<(), RuntimeError> {
+        if self.store.is_ephemeral_mode() {
+            return Ok(());
+        }
+        save_persisted_viewport_state(self.store.root(), &self.viewport)
     }
 
     /// Returns the `(turn, script, syscalls)` from the most recent audited Luau turn, if any.
@@ -1147,15 +1158,23 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
 
         for &cid in &outcome.unpinned_lenses {
             self.viewport.unpin_id(cid);
+            if let Some(cell) = self.store.peek(cid) {
+                if let Some(key) = cell.key() {
+                    self.viewport.unpin_key(key);
+                }
+            }
         }
 
         for &cid in &outcome.pinned_lenses {
-            self.viewport.pin_id(cid, self.turn_number);
             if let Some(cell) = self.store.peek(cid) {
                 if let Some(key) = cell.key() {
                     self.viewport.record_key_latest(key, cid);
+                    self.viewport.pin_key(key, self.turn_number);
+                    self.viewport.unpin_id(cid);
+                    continue;
                 }
             }
+            self.viewport.pin_id(cid, self.turn_number);
         }
 
         for &cid in &outcome.ephemeral_pins {
@@ -1166,6 +1185,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 }
             }
         }
+
+        self.persist_viewport_state()?;
 
         if let Some(done_cell) = outcome.done_cell {
             let bytes = self.store.read_blob(done_cell.payload_ref())?;
@@ -1311,6 +1332,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             "Inspect-Before-Conclude guardrail: you emitted a negative/absence claim after reading unseen output in the same turn without pinning it. The unpinned observation(s) have been ephemerally pinned in this Viewport—inspect their actual contents before replying."
                 .to_owned(),
         );
+        let _ = self.persist_viewport_state();
         true
     }
 
@@ -1708,6 +1730,37 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
             spent,
         },
     }
+}
+
+const VIEWPORT_STATE_FILE: &str = "viewport_state.json";
+
+fn load_persisted_viewport_state(store_root: &std::path::Path) -> Result<ViewportState, RuntimeError> {
+    let path = store_root.join(VIEWPORT_STATE_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            RuntimeError::Config(format!(
+                "failed to parse persisted viewport state '{}': {e}",
+                path.display()
+            ))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ViewportState::default()),
+        Err(err) => Err(RuntimeError::Io(err)),
+    }
+}
+
+fn save_persisted_viewport_state(
+    store_root: &std::path::Path,
+    state: &ViewportState,
+) -> Result<(), RuntimeError> {
+    let path = store_root.join(VIEWPORT_STATE_FILE);
+    let tmp = store_root.join(format!(
+        ".{VIEWPORT_STATE_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    let bytes = serde_json::to_vec_pretty(state)?;
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }
 
 fn contains_absence_phrase(text: &str) -> bool {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,12 @@ pub const ANTHROPIC_OAUTH_TOKEN_PATH: &str = "/v1/oauth/token";
 pub const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// Required `anthropic-beta` header for `ant auth login` OAuth bearer tokens.
 pub const OAUTH_API_BETA_HEADER: &str = "oauth-2025-04-20";
+/// Default maximum number of retries on transient HTTP 429 / 529 responses.
+pub const DEFAULT_MAX_TRANSIENT_RETRIES: u32 = 3;
+/// Default base delay for exponential backoff on transient HTTP 429 / 529 responses.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+/// Hard upper bound on any single retry delay (including `Retry-After` headers).
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 const CREDENTIALS_FILE_VERSION: &str = "1.0";
 const MANDATORY_REFRESH_THRESHOLD_SECS: u64 = 30;
@@ -148,6 +154,8 @@ pub struct AnthropicClient {
     base_url: String,
     model: String,
     max_tokens: u32,
+    max_transient_retries: u32,
+    retry_base_delay: Duration,
     refresh_lock: Arc<AsyncMutex<()>>,
 }
 
@@ -297,14 +305,38 @@ impl AnthropicClient {
             base_url,
             model: model.into(),
             max_tokens,
+            max_transient_retries: DEFAULT_MAX_TRANSIENT_RETRIES,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             refresh_lock: Arc::new(AsyncMutex::new(())),
         })
+    }
+
+    /// Overrides the base delay used for exponential backoff on transient HTTP 429/529
+    /// responses (primarily useful for deterministic millisecond-fast tests).
+    #[must_use]
+    pub const fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Overrides the maximum number of bounded retries on transient HTTP 429/529 responses.
+    #[must_use]
+    pub const fn with_max_transient_retries(mut self, max_retries: u32) -> Self {
+        self.max_transient_retries = max_retries;
+        self
     }
 
     /// Returns the active `ant` profile name loaded by this client.
     #[must_use]
     pub fn profile_name(&self) -> &str {
         &self.profile_name
+    }
+
+    /// Serializes the exact Anthropic Messages JSON request body for `viewport`
+    /// (with `cache_control` breakpoints on the system prompt and pinned lenses blocks).
+    pub fn request_body_json(&self, viewport: &RenderedViewport) -> Result<String, RuntimeError> {
+        let body = self.build_request_body(viewport);
+        Ok(serde_json::to_string(&body)?)
     }
 
     /// Builds the Anthropic Messages JSON request body with explicit `cache_control`
@@ -465,15 +497,43 @@ impl LlmClient for AnthropicClient {
         Box::pin(async move {
             let body = self.build_request_body(viewport);
 
-            let token = self.resolve_access_token(false).await?;
-            let mut resp = self.send_messages_request(&body, &token).await?;
+            let mut token = self.resolve_access_token(false).await?;
+            let mut refreshed_on_401 = false;
+            let mut transient_attempt: u32 = 0;
 
-            // Retry once with a forced refresh on 401 when refresh is configured.
-            // Propagate any refresh Auth error so the user gets an actionable message.
-            if resp.status().as_u16() == 401 && self.client_id.is_some() {
-                let fresh_token = self.resolve_access_token(true).await?;
-                resp = self.send_messages_request(&body, &fresh_token).await?;
-            }
+            let resp = loop {
+                let resp = self.send_messages_request(&body, &token).await?;
+                let status_code = resp.status().as_u16();
+
+                // Retry once with a forced refresh on 401 when refresh is configured.
+                // Propagate any refresh Auth error so the user gets an actionable message.
+                if status_code == 401 && !refreshed_on_401 && self.client_id.is_some() {
+                    refreshed_on_401 = true;
+                    token = self.resolve_access_token(true).await?;
+                    continue;
+                }
+
+                // Bounded transient retry for HTTP 429 (Too Many Requests) and 529 (Overloaded).
+                if is_transient_retry_status(status_code)
+                    && transient_attempt < self.max_transient_retries
+                {
+                    let retry_after = if status_code == 429 {
+                        parse_retry_after_header(resp.headers())
+                    } else {
+                        None
+                    };
+                    let delay =
+                        compute_retry_delay(retry_after, self.retry_base_delay, transient_attempt);
+                    transient_attempt += 1;
+                    drop(resp);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+
+                break resp;
+            };
 
             let status = resp.status();
             if !status.is_success() {
@@ -506,6 +566,43 @@ impl LlmClient for AnthropicClient {
             })
         })
     }
+}
+
+fn is_transient_retry_status(status: u16) -> bool {
+    status == 429 || status == 529
+}
+
+fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_DELAY));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>() {
+        if secs_f.is_finite() && secs_f >= 0.0 {
+            let clamped = secs_f.min(MAX_RETRY_DELAY.as_secs_f64());
+            return Duration::try_from_secs_f64(clamped).ok();
+        }
+    }
+    None
+}
+
+fn compute_retry_delay(
+    retry_after: Option<Duration>,
+    base_delay: Duration,
+    attempt: u32,
+) -> Duration {
+    if let Some(ra) = retry_after {
+        return ra.min(MAX_RETRY_DELAY);
+    }
+    let multiplier = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
+    base_delay.saturating_mul(multiplier).min(MAX_RETRY_DELAY)
 }
 
 fn read_nonempty_env(name: &str) -> Option<String> {
