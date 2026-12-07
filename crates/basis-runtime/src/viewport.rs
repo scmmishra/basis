@@ -13,12 +13,14 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
 1. **Pure Present:** You have no chat history and local Luau variables do not persist across turns. Pin cells you need next turn (`query({ pin = { key_or_id } })`), unpin finished ones, and use `ephemeral = true` for one-turn reads. Check `Available Store Keys` in the Viewport and `peek(key)` before redoing work.
 2. **Truth Engine:** Only an approved Oracle via `verify()` can promote a cell to `"Verified"`. Never trust `"Stale"` cells—re-observe and re-derive them.
 3. **Provenance:** Both `get(id)` and `act()` auto-add their cell IDs to the turn's read set; subsequent `put(key, val)` links those dependencies automatically. Use `peek()` for untracked reads of existing cells, or pass explicit `{ deps = { ... } }` to `put()`.
-4. **Single Block Protocol:** Emit EXACTLY ONE fenced ```lua ... ``` block per turn with zero prose outside it.
+4. **Inspect Before Conclude (No Blind Parsing):**
+   - Inside a single Luau turn, you cannot see the raw text of a newly called `act("read_file", ...)` or `act("shell", ...)` before your script finishes. Guessing string patterns on unseen outputs causes false negatives.
+   - Use `json.decode(cell.value)` for structured `act()` results, and whenever you read a file or run a command whose output was not already visible in your Viewport, **never** emit `reply()` or `done()` with a negative/absence claim (`not found`, `missing`, `does not exist`) in that same turn. Instead, pin the returned cell with `query({ pin = { cell.id }, ephemeral = true })` and take a `Continue` turn so you can inspect the actual content in the next Viewport before concluding.
+5. **Single Block Protocol:** Emit EXACTLY ONE fenced ```lua ... ``` block per turn with zero prose outside it.
    - End with `reply(text)` to answer the user and pause for input (prefer `reply()` in interactive sessions).
    - End with `done(summary)` to finish a subagent or terminate the session.
    - Emit neither to take another autonomous turn (`Continue`).
-   - **No blind parsing:** Use `json.decode(cell.value)` for structured `act()` results, or ephemeral-pin and `Continue` to inspect unfamiliar output before replying.
-5. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
+6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
 
 ## Guest Luau Syscall API
 - `Cell`: `{ id, key, provenance, value, depends_on, receipt }` (`provenance`: `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
@@ -31,7 +33,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
   - `write_file`: `{ path, content }` -> `{ path, bytes_written, blake3 }`
   - `edit_file`: `{ path, old_str, new_str [, replace_all] }` -> `{ path, replacements, blake3 }`
   - `shell`: `{ cmd [, timeout_secs] }` -> `{ stdout, stderr, exit_code }`
-  - Discover MCP/other actions via `query({ capabilities = "prefix.*" })`.
+  - Discover configured/MCP actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
 - `spawn({ name, prompt [, capabilities, budget, model] }) -> Handle` | `await_all(h1, ...) -> Cell...`
@@ -158,6 +160,8 @@ pub struct DynamicTurnInput<'a> {
     pub shell_network_enabled: bool,
     /// Non-builtin `act()` actions permitted on the active timeline (e.g. `"npm_view(net)"`).
     pub extra_actions: &'a [String],
+    /// Pre-formatted 1-turn ephemeral projected context slice (`.basis/projections/*.md`).
+    pub projected_slice: &'a str,
 }
 
 /// Rendered 3-section prompt-cache-optimized Viewport.
@@ -227,6 +231,7 @@ pub fn render_viewport_with_cell_threshold(
 ) -> Result<RenderedViewport, RuntimeError> {
     let resolved = resolve_pinned_lenses(store, state, dynamic.turn_number)?;
     let total_pinned_tokens: usize = resolved.iter().map(|r| r.estimated_tokens).sum();
+    let persistent: Vec<&ResolvedLens> = resolved.iter().filter(|r| !r.ephemeral).collect();
 
     let (pinned_lenses, is_overflow) = if total_pinned_tokens > viewport_token_budget {
         (
@@ -234,10 +239,16 @@ pub fn render_viewport_with_cell_threshold(
             true,
         )
     } else {
-        (format_pinned_lenses(&resolved), false)
+        (format_pinned_lenses(&persistent), false)
     };
 
-    let dynamic_state = format_dynamic_state(store, dynamic, &resolved, max_pinned_cell_tokens)?;
+    let dynamic_state = format_dynamic_state(
+        store,
+        dynamic,
+        &resolved,
+        is_overflow,
+        max_pinned_cell_tokens,
+    )?;
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"basis.viewport.v1");
@@ -383,26 +394,25 @@ const fn provenance_rank(p: Provenance) -> u8 {
     }
 }
 
-fn format_pinned_lenses(entries: &[ResolvedLens]) -> String {
+fn format_pinned_lenses(entries: &[&ResolvedLens]) -> String {
     let mut out = String::from("## Pinned Lenses\n");
     if entries.is_empty() {
         out.push_str("(no pinned cells)\n");
         return out;
     }
 
-    // Keep cached headers immutable (`pinned_turn=N` instead of shifting `age=N`) so
-    // Anthropic prompt caching hits `cache_read_input_tokens` across turns. Live turn age
-    // and soft size warnings are emitted in the uncached Dynamic Turn State section.
+    // Keep cached headers immutable (`pinned_turn=N` instead of shifting `age=N`) and
+    // render ONLY persistent lenses here so Anthropic prompt caching hits
+    // `cache_read_input_tokens` across turns even while 1-turn ephemeral lenses rotate
+    // in Section 3 (`dynamic_state`).
     for entry in entries {
-        let ephem_tag = if entry.ephemeral { " | ephemeral" } else { "" };
         let _ = writeln!(
             out,
-            "\n[{} | {} | key={} | pinned_turn={}{}]\n{}",
+            "\n[{} | {} | key={} | pinned_turn={}]\n{}",
             entry.cell.id(),
             entry.cell.provenance(),
             entry.display_key,
             entry.pinned_turn,
-            ephem_tag,
             entry.payload_text,
         );
     }
@@ -442,6 +452,7 @@ fn format_dynamic_state(
     store: &BasisStore,
     dynamic: &DynamicTurnInput<'_>,
     pinned_lenses: &[ResolvedLens],
+    is_overflow: bool,
     max_pinned_cell_tokens: usize,
 ) -> Result<String, RuntimeError> {
     let mut out = String::from("## Dynamic Turn State\n");
@@ -525,6 +536,33 @@ fn format_dynamic_state(
             );
         } else {
             let _ = writeln!(out, "{}", shown.join(", "));
+        }
+    }
+
+    if !is_overflow {
+        let ephemeral: Vec<&ResolvedLens> =
+            pinned_lenses.iter().filter(|r| r.ephemeral).collect();
+        if !ephemeral.is_empty() {
+            out.push_str("\n### Ephemeral Lenses (1-turn pinned observations)\n");
+            for entry in ephemeral {
+                let _ = writeln!(
+                    out,
+                    "\n[{} | {} | key={} | pinned_turn={} | ephemeral]\n{}",
+                    entry.cell.id(),
+                    entry.cell.provenance(),
+                    entry.display_key,
+                    entry.pinned_turn,
+                    entry.payload_text,
+                );
+            }
+        }
+    }
+
+    if !dynamic.projected_slice.is_empty() {
+        out.push_str("\n### Projected Context Slice (1-turn ephemeral)\n");
+        out.push_str(dynamic.projected_slice);
+        if !dynamic.projected_slice.ends_with('\n') {
+            out.push('\n');
         }
     }
 

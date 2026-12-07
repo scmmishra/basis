@@ -17,6 +17,17 @@ pub struct SyscallRecord {
     pub detail: String,
 }
 
+/// Diagnostic trace captured during a Luau turn (preserved even when a turn fails mid-script).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTrace {
+    /// Ordered trace of kernel syscalls executed prior to completion or failure.
+    pub syscalls: Vec<SyscallRecord>,
+    /// Relative paths touched by `read_file` / `write_file` / `edit_file` during the turn.
+    pub touched_paths: Vec<String>,
+    /// Action verb names invoked via `act()` during the turn.
+    pub invoked_actions: Vec<String>,
+}
+
 /// Structured result of executing a single sandboxed Luau guest turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnOutcome {
@@ -32,6 +43,12 @@ pub struct TurnOutcome {
     pub replies: Vec<String>,
     /// Final result cell if the script called `done(summary)` to terminate the loop.
     pub done_cell: Option<Cell>,
+    /// Cell IDs returned by non-write `act()` calls (`action != "write_file" && action != "edit_file"`).
+    pub fresh_observations: Vec<CellId>,
+    /// Relative paths touched by `read_file` / `write_file` / `edit_file` during the turn.
+    pub touched_paths: Vec<String>,
+    /// Action verb names invoked via `act()` during the turn.
+    pub invoked_actions: Vec<String>,
 }
 
 /// Sandboxed Luau VM runner for the Basis cognitive kernel.
@@ -70,17 +87,18 @@ impl BasisVm {
             .map_err(|(err, _)| err)
     }
 
-    /// Evaluates one guest Luau script turn, returning the ordered syscall trace
-    /// executed prior to failure on any error (enabling partial-turn error diagnostics).
+    /// Evaluates one guest Luau script turn, returning the ordered syscall trace and
+    /// captured turn signals executed prior to failure on any error (enabling partial-turn
+    /// error diagnostics and deterministic projection matching on recovery turns).
     pub fn eval_turn_with_trace(
         &self,
         script: &str,
         store: &mut BasisStore,
         host: &mut HostCallbacks<'_>,
-    ) -> Result<TurnOutcome, (VmError, Vec<SyscallRecord>)> {
+    ) -> Result<TurnOutcome, (VmError, Box<TurnTrace>)> {
         store.reset_read_set();
 
-        let lua = create_stripped_luau().map_err(|e| (e, Vec::new()))?;
+        let lua = create_stripped_luau().map_err(|e| (e, Box::new(TurnTrace::default())))?;
         let ctx = RefCell::new(TurnContext::new(store, host));
 
         let mut tripped_flag = None;
@@ -107,15 +125,15 @@ impl BasisVm {
                 VmError::InstructionLimitExceeded {
                     limit: self.config.max_interrupts,
                 },
-                turn_ctx.syscalls,
+                Box::new(turn_ctx.into_trace()),
             ));
         }
 
         // Human approval gates cannot be bypassed or swallowed via `pcall(act, ...)`.
-        if let Some((action, args)) = turn_ctx.pending_approval {
+        if let Some((action, args)) = turn_ctx.pending_approval.clone() {
             return Err((
                 VmError::ApprovalRequired { action, args },
-                turn_ctx.syscalls,
+                Box::new(turn_ctx.into_trace()),
             ));
         }
 
@@ -125,23 +143,23 @@ impl BasisVm {
                 if is_done_signal(&err) {
                     return Ok(turn_ctx.into_outcome());
                 }
-                let syscalls = turn_ctx.syscalls;
+                let trace = Box::new(turn_ctx.into_trace());
                 if is_memory_error(&err) {
                     return Err((
                         VmError::MemoryLimitExceeded {
                             limit_bytes: self.config.memory_limit_bytes,
                         },
-                        syscalls,
+                        trace,
                     ));
                 }
                 if let Some(vm_err) = extract_vm_error(&err) {
-                    return Err((vm_err, syscalls));
+                    return Err((vm_err, trace));
                 }
                 let vm_err = match err {
                     mlua::Error::SyntaxError { message, .. } => VmError::SyntaxError(message),
                     other => VmError::RuntimeError(other.to_string()),
                 };
-                Err((vm_err, syscalls))
+                Err((vm_err, trace))
             }
         }
     }

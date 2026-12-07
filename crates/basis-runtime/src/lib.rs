@@ -5,6 +5,7 @@ pub mod audit;
 pub mod error;
 pub mod events;
 pub mod llm;
+pub mod projection;
 pub mod runtime;
 pub mod viewport;
 
@@ -15,6 +16,10 @@ pub use llm::anthropic::{
     AnthropicClient, ANTHROPIC_API_VERSION, ANTHROPIC_DEFAULT_BASE_URL, OAUTH_API_BETA_HEADER,
 };
 pub use llm::{extract_luau_block, LlmClient, LlmResponse, TokenUsage};
+pub use projection::{
+    format_projected_slice, load_projection_rules, match_projection_rules, parse_projection_rule,
+    ProjectionFrontmatter, ProjectionRule, TurnSignals, DEFAULT_MAX_PROJECTION_BYTES,
+};
 pub use runtime::{
     default_interactive_capabilities, readonly_capabilities, BasisRuntime, RuntimeConfig,
     StepOutcome,

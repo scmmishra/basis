@@ -24,6 +24,10 @@ use basis_vm::{
 use crate::audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
 use crate::events::{PinnedLensSummary, RuntimeEvent, ViewportSummary};
 use crate::llm::{extract_luau_block, LlmClient, TokenUsage};
+use crate::projection::{
+    format_projected_slice, load_projection_rules, match_projection_rules, ProjectionRule,
+    TurnSignals, DEFAULT_MAX_PROJECTION_BYTES,
+};
 use crate::viewport::{
     estimate_tokens, render_viewport_with_cell_threshold, DynamicTurnInput, RenderedViewport,
     ViewportState,
@@ -80,6 +84,9 @@ pub struct RuntimeConfig {
     pub store_root: PathBuf,
     pub workspace_root: PathBuf,
     pub config_base_dir: PathBuf,
+    /// Optional explicit directory for `.basis/projections/*.md` rules
+    /// (defaults to `store_root.join("projections")`).
+    pub projections_dir: Option<PathBuf>,
     pub basis_config: BasisConfig,
     pub vm_config: VmConfig,
     pub sandbox_mode: ShellSandboxMode,
@@ -93,6 +100,8 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     config: BasisConfig,
     workspace_root: PathBuf,
     config_base_dir: PathBuf,
+    projections_dir: PathBuf,
+    projection_rules: Vec<ProjectionRule>,
     overlays: Arc<Mutex<OverlayManager>>,
     active_timeline: Arc<Mutex<String>>,
     sandbox_mode: ShellSandboxMode,
@@ -106,6 +115,9 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     cumulative_input_tokens: u64,
     cumulative_cache_read_tokens: u64,
     last_turn_error: Option<String>,
+    last_turn_touched_paths: Vec<String>,
+    last_turn_invoked_actions: Vec<String>,
+    blind_parse_guard_fired: bool,
     recent_observed_or_stale: Vec<CellId>,
     latest_asserted: Vec<CellId>,
     pending_approval: Option<PendingApproval>,
@@ -153,6 +165,10 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let mcp = Arc::new(Mutex::new(McpManager::new(
             runtime_cfg.basis_config.mcp_servers.clone(),
         )));
+        let projections_dir = runtime_cfg
+            .projections_dir
+            .unwrap_or_else(|| runtime_cfg.store_root.join("projections"));
+        let projection_rules = load_projection_rules(&projections_dir)?;
 
         Ok(Self {
             llm,
@@ -160,6 +176,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             config: runtime_cfg.basis_config,
             workspace_root: runtime_cfg.workspace_root,
             config_base_dir: runtime_cfg.config_base_dir,
+            projections_dir,
+            projection_rules,
             overlays: Arc::new(Mutex::new(overlays)),
             active_timeline: Arc::new(Mutex::new(active_name)),
             sandbox_mode: runtime_cfg.sandbox_mode,
@@ -173,6 +191,9 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             cumulative_input_tokens,
             cumulative_cache_read_tokens,
             last_turn_error: None,
+            last_turn_touched_paths: Vec::new(),
+            last_turn_invoked_actions: Vec::new(),
+            blind_parse_guard_fired: false,
             recent_observed_or_stale: Vec::new(),
             latest_asserted: Vec::new(),
             pending_approval: None,
@@ -554,11 +575,15 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let cell = self.store.put_asserted(Some(key.clone()), text.as_bytes())?;
         self.viewport.record_key_latest(key, cell.id());
         self.latest_asserted = vec![cell.id()];
+        self.blind_parse_guard_fired = false;
+        self.last_turn_touched_paths.clear();
+        self.last_turn_invoked_actions.clear();
         Ok(cell)
     }
 
     /// Renders the current Viewport without invoking the LLM.
     pub fn render_current_viewport(&self) -> Result<RenderedViewport, RuntimeError> {
+        let active_name = self.store.active_timeline().name().to_owned();
         let caps = self.store.active_timeline().capabilities();
         let has_net_cap = !caps.network_hosts.is_empty();
         let shell_network_enabled = self.config.allows_network("shell") && has_net_cap;
@@ -583,6 +608,45 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 }
             })
             .collect();
+
+        let projected_slice = if self.projection_rules.is_empty() {
+            String::new()
+        } else {
+            let active_workspace = self
+                .overlays
+                .lock()
+                .ok()
+                .and_then(|mgr| mgr.overlay_dir(&active_name).ok().map(PathBuf::from))
+                .unwrap_or_else(|| self.workspace_root.clone());
+
+            let user_prompt_owned = self.latest_asserted.last().and_then(|&cid| {
+                let cell = self.store.peek(cid)?;
+                let bytes = self.store.read_blob(cell.payload_ref()).ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            });
+
+            let mut touched_set: BTreeSet<String> =
+                self.last_turn_touched_paths.iter().cloned().collect();
+            for cell in self.viewport.resolved_pinned_cells(&self.store)? {
+                if let Some(key) = cell.key() {
+                    if let Some(rel) = key.strip_prefix("file:") {
+                        touched_set.insert(rel.to_owned());
+                    }
+                }
+            }
+            let touched_paths: Vec<String> = touched_set.into_iter().collect();
+
+            let signals = TurnSignals {
+                workspace_root: &active_workspace,
+                user_prompt: user_prompt_owned.as_deref(),
+                touched_paths: &touched_paths,
+                invoked_actions: &self.last_turn_invoked_actions,
+                last_error: self.last_turn_error.as_deref(),
+            };
+            let matched = match_projection_rules(&self.projection_rules, &signals);
+            format_projected_slice(&matched, DEFAULT_MAX_PROJECTION_BYTES)
+        };
+
         let dynamic = DynamicTurnInput {
             turn_number: self.turn_number + 1,
             budget: &self.budget,
@@ -591,6 +655,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             last_turn_error: self.last_turn_error.as_deref(),
             shell_network_enabled,
             extra_actions: &extra_actions,
+            projected_slice: &projected_slice,
         };
         render_viewport_with_cell_threshold(
             &self.store,
@@ -955,6 +1020,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             parent_budget: self.budget,
             config: self.config.clone(),
             config_base_dir: self.config_base_dir.clone(),
+            projections_dir: self.projections_dir.clone(),
             overlays: Arc::clone(&self.overlays),
             sandbox_mode: self.sandbox_mode,
             vm_config: self.vm.config(),
@@ -986,6 +1052,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 if !mutations.is_empty() {
                     let _ = apply_file_mutations(&mut self.store, &mutations)?;
                 }
+                self.last_turn_touched_paths = turn_outcome.touched_paths.clone();
+                self.last_turn_invoked_actions = turn_outcome.invoked_actions.clone();
                 self.update_recent_deltas(&before_snapshot);
                 self.finalize_turn_outcome(
                     turn_outcome,
@@ -995,7 +1063,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     usd_cents,
                 )
             }
-            Err((VmError::ApprovalRequired { action, args }, syscalls)) => {
+            Err((VmError::ApprovalRequired { action, args }, trace)) => {
                 // Roll back any partial writes performed prior to the approval-gated action
                 // so replay after human approval is idempotent.
                 if let Some(snapshot) = overlay_snapshot {
@@ -1014,7 +1082,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 let audit_entry = self.record_audit(
                     viewport_hash,
                     Some(script.clone()),
-                    syscalls,
+                    trace.syscalls,
                     Vec::new(),
                     usage,
                     usd_cents,
@@ -1031,7 +1099,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     audit_entry,
                 })
             }
-            Err((vm_err, syscalls)) => {
+            Err((vm_err, trace)) => {
                 // Partial Luau Turn Recovery: roll back partial filesystem writes and inject
                 // an ephemeral last_turn_error containing both the error line and syscall trace.
                 if let Some(snapshot) = overlay_snapshot {
@@ -1040,7 +1108,9 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     })?;
                     mgr.rollback_overlay(snapshot)?;
                 }
-                let trace_str = format_syscall_trace(&syscalls);
+                self.last_turn_touched_paths = trace.touched_paths;
+                self.last_turn_invoked_actions = trace.invoked_actions;
+                let trace_str = format_syscall_trace(&trace.syscalls);
                 let err_msg = format!(
                     "Luau turn failed: {vm_err}\nPartial filesystem writes were rolled back.\nSyscalls before failure: {trace_str}"
                 );
@@ -1049,7 +1119,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 let audit_entry = self.record_audit(
                     viewport_hash,
                     Some(script),
-                    syscalls,
+                    trace.syscalls,
                     Vec::new(),
                     usage,
                     usd_cents,
@@ -1100,6 +1170,22 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         if let Some(done_cell) = outcome.done_cell {
             let bytes = self.store.read_blob(done_cell.payload_ref())?;
             let summary = String::from_utf8_lossy(&bytes).into_owned();
+            if self.maybe_trigger_blind_parse_guard(&outcome.fresh_observations, &summary) {
+                let audit_entry = self.record_audit(
+                    viewport_hash,
+                    Some(script),
+                    outcome.syscalls,
+                    outcome.pinned_lenses,
+                    usage,
+                    usd_cents,
+                    AuditOutcomeSummary::Continue,
+                )?;
+                return Ok(StepOutcome::Continue {
+                    usage,
+                    usd_cents,
+                    audit_entry,
+                });
+            }
             let audit_entry = self.record_audit(
                 viewport_hash,
                 Some(script),
@@ -1122,6 +1208,23 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         }
 
         if !outcome.replies.is_empty() {
+            let joined = outcome.replies.join("\n");
+            if self.maybe_trigger_blind_parse_guard(&outcome.fresh_observations, &joined) {
+                let audit_entry = self.record_audit(
+                    viewport_hash,
+                    Some(script),
+                    outcome.syscalls,
+                    outcome.pinned_lenses,
+                    usage,
+                    usd_cents,
+                    AuditOutcomeSummary::Continue,
+                )?;
+                return Ok(StepOutcome::Continue {
+                    usage,
+                    usd_cents,
+                    audit_entry,
+                });
+            }
             let audit_entry = self.record_audit(
                 viewport_hash,
                 Some(script),
@@ -1155,6 +1258,60 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             usd_cents,
             audit_entry,
         })
+    }
+
+    fn maybe_trigger_blind_parse_guard(
+        &mut self,
+        fresh_observations: &[CellId],
+        candidate_text: &str,
+    ) -> bool {
+        if self.blind_parse_guard_fired || fresh_observations.is_empty() {
+            return false;
+        }
+        if !contains_absence_phrase(candidate_text) {
+            return false;
+        }
+
+        let mut unpinned_fresh = Vec::new();
+        for &cid in fresh_observations {
+            if self.viewport.pinned_ids().contains_key(&cid)
+                || self.viewport.ephemeral_ids().contains_key(&cid)
+            {
+                continue;
+            }
+            if let Some(cell) = self.store.peek(cid) {
+                if let Some(key) = cell.key() {
+                    if self.viewport.pinned_keys().contains_key(key) {
+                        continue;
+                    }
+                }
+            }
+            if !observation_has_nonempty_payload(&self.store, cid) {
+                continue;
+            }
+            if !unpinned_fresh.contains(&cid) {
+                unpinned_fresh.push(cid);
+            }
+        }
+
+        if unpinned_fresh.is_empty() {
+            return false;
+        }
+
+        self.blind_parse_guard_fired = true;
+        for cid in unpinned_fresh {
+            self.viewport.pin_id_ephemeral(cid, self.turn_number);
+            if let Some(cell) = self.store.peek(cid) {
+                if let Some(key) = cell.key() {
+                    self.viewport.record_key_latest(key, cid);
+                }
+            }
+        }
+        self.last_turn_error = Some(
+            "Inspect-Before-Conclude guardrail: you emitted a negative/absence claim after reading unseen output in the same turn without pinning it. The unpinned observation(s) have been ephemerally pinned in this Viewport—inspect their actual contents before replying."
+                .to_owned(),
+        );
+        true
     }
 
     fn update_recent_deltas(&mut self, before_snapshot: &BTreeMap<CellId, Hash>) {
@@ -1229,6 +1386,7 @@ struct RuntimeSpawner<L: LlmClient + 'static> {
     parent_budget: Budget,
     config: BasisConfig,
     config_base_dir: PathBuf,
+    projections_dir: PathBuf,
     overlays: Arc<Mutex<OverlayManager>>,
     sandbox_mode: ShellSandboxMode,
     vm_config: VmConfig,
@@ -1317,6 +1475,7 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
         // Launch all awaited sibling children concurrently on the Tokio runtime.
         let parent_store_root = self.parent_store_root.clone();
         let config_base_dir = self.config_base_dir.clone();
+        let projections_dir = self.projections_dir.clone();
         let config = self.config.clone();
         let vm_config = self.vm_config;
         let sandbox_mode = self.sandbox_mode;
@@ -1341,6 +1500,7 @@ impl<L: LlmClient + 'static> SpawnHandler for RuntimeSpawner<L> {
                             store_root: child_store_root,
                             workspace_root: pending.overlay_dir,
                             config_base_dir: config_base_dir.clone(),
+                            projections_dir: Some(projections_dir.clone()),
                             basis_config: config.clone(),
                             vm_config,
                             sandbox_mode,
@@ -1548,6 +1708,49 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
             spent,
         },
     }
+}
+
+fn contains_absence_phrase(text: &str) -> bool {
+    const ABSENCE_PHRASES: &[&str] = &[
+        "not found",
+        "doesn't list",
+        "does not list",
+        "doesn't contain",
+        "does not contain",
+        "does not exist",
+        "doesn't exist",
+        "missing from",
+        "is missing",
+        "no such file",
+    ];
+    let lower = text.to_ascii_lowercase();
+    ABSENCE_PHRASES.iter().any(|phrase| lower.contains(phrase))
+}
+
+fn observation_has_nonempty_payload(store: &BasisStore, cid: CellId) -> bool {
+    let Some(cell) = store.peek(cid) else {
+        return false;
+    };
+    let Ok(bytes) = store.read_blob(cell.payload_ref()) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(obj) = val.as_object() {
+            if let Some(content) = obj.get("content").and_then(serde_json::Value::as_str) {
+                return !content.trim().is_empty();
+            }
+            let has_stdout = obj.get("stdout").and_then(serde_json::Value::as_str);
+            let has_stderr = obj.get("stderr").and_then(serde_json::Value::as_str);
+            if has_stdout.is_some() || has_stderr.is_some() {
+                return has_stdout.is_some_and(|s| !s.trim().is_empty())
+                    || has_stderr.is_some_and(|s| !s.trim().is_empty());
+            }
+        }
+    }
+    true
 }
 
 fn is_missing_or_escaped_host_err(err: &HostError) -> bool {

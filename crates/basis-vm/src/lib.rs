@@ -21,4 +21,4 @@ pub use host::{
     OracleOutcome, OracleRequest, SpawnHandle, SpawnHandler, SpawnRequest, UnsupportedSpawnHandler,
 };
 pub use sandbox::{VmConfig, DEFAULT_MAX_INTERRUPTS, DEFAULT_MEMORY_LIMIT_BYTES};
-pub use vm::{BasisVm, SyscallRecord, TurnOutcome};
+pub use vm::{BasisVm, SyscallRecord, TurnOutcome, TurnTrace};

@@ -194,6 +194,26 @@ impl CapabilitySet {
     }
 }
 
+/// Validates a POSIX filesystem glob pattern using the kernel's strict glob syntax
+/// (rejecting empty patterns, `..` traversal, backslashes, trailing `/`, and NUL bytes).
+pub fn validate_glob(pattern: &str) -> Result<(), CoreError> {
+    let _ = parse_glob(pattern)?;
+    Ok(())
+}
+
+/// Evaluates whether a concrete POSIX path `path` matches `pattern`.
+///
+/// Validates `pattern` via [`validate_glob`] (returning `Err(CoreError::InvalidCapabilityPattern)`
+/// for malformed patterns). Concrete path metacharacters (`*`, `?`, `[`, `{`) are matched
+/// literally; invalid concrete paths (e.g., containing `..`, `\`, or NUL bytes) return `Ok(false)`.
+pub fn glob_matches(pattern: &str, path: &str) -> Result<bool, CoreError> {
+    let glob = parse_glob(pattern)?;
+    let Ok(concrete) = parse_concrete_path(path) else {
+        return Ok(false);
+    };
+    Ok(glob_matches_concrete_path(&glob, &concrete))
+}
+
 /// Returns `true` if `verb` names a mutating git action or wildcard that covers one.
 #[must_use]
 pub fn is_mutating_git_verb(verb: &str) -> bool {

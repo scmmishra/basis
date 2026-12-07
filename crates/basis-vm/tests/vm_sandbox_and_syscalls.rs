@@ -883,3 +883,97 @@ fn spawn_rejects_unknown_option_keys_and_formats_custom_action_detail() {
     );
     assert!(spawner.requests.is_empty());
 }
+
+#[test]
+fn fresh_observations_and_turn_signals_tracking() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(
+        &dir,
+        &["read_file", "write_file", "edit_file", "shell", "npm_view"],
+        &[],
+    );
+    let vm = BasisVm::default();
+
+    struct MultiAction;
+    impl ActionHandler for MultiAction {
+        fn execute(
+            &mut self,
+            request: &ActionRequest,
+            _capabilities: &CapabilitySet,
+        ) -> Result<ActionOutput, VmError> {
+            let key = match request.action.as_str() {
+                "read_file" | "write_file" | "edit_file" => request
+                    .args
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|p| format!("file:{p}")),
+                other => Some(format!("action:{other}")),
+            };
+            Ok(ActionOutput {
+                key,
+                payload: b"{\"ok\":true}".to_vec(),
+            })
+        }
+    }
+
+    let mut actions = MultiAction;
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = UnsupportedSpawnHandler;
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    let outcome = vm
+        .eval_turn(
+            r#"
+            local r = act("read_file", { path = "package.json" })
+            local s = act("shell", { cmd = "echo hi" })
+            local n = act("npm_view", { package = "astro" })
+            local w = act("write_file", { path = "out.txt", content = "hello" })
+            local e = act("edit_file", { path = "out.txt", old_str = "hello", new_str = "world" })
+            assert(r.id and s.id and n.id and w.id and e.id)
+            "#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap();
+
+    // read_file, shell, and custom/MCP actions populate fresh_observations; write_file/edit_file do not.
+    assert_eq!(outcome.fresh_observations.len(), 3);
+    assert_eq!(
+        outcome.touched_paths,
+        vec!["package.json".to_owned(), "out.txt".to_owned()]
+    );
+    assert_eq!(
+        outcome.invoked_actions,
+        vec![
+            "read_file".to_owned(),
+            "shell".to_owned(),
+            "npm_view".to_owned(),
+            "write_file".to_owned(),
+            "edit_file".to_owned(),
+        ]
+    );
+
+    // Signals must also be preserved when a turn fails with a Luau runtime error.
+    let (_err, trace) = vm
+        .eval_turn_with_trace(
+            r#"
+            act("read_file", { path = "astro.config.mjs" })
+            act("npm_view", { package = "astro" })
+            error("simulated mid-turn boom")
+            "#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap_err();
+
+    assert_eq!(trace.touched_paths, vec!["astro.config.mjs".to_owned()]);
+    assert_eq!(
+        trace.invoked_actions,
+        vec!["read_file".to_owned(), "npm_view".to_owned()]
+    );
+    assert_eq!(trace.syscalls.len(), 2);
+}

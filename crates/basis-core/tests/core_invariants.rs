@@ -766,3 +766,60 @@ fn timeline_spawn_enforces_lineage_attenuation_and_fork_depth() {
     let decoded: Timeline = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, child);
 }
+
+// ---------------------------------------------------------------------------
+// Standalone POSIX glob helper tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn glob_matches_supports_star_globstar_and_rejects_invalid_patterns() {
+    basis_core::validate_glob("astro.config.*").unwrap();
+    basis_core::validate_glob("node_modules/astro/**").unwrap();
+    basis_core::validate_glob("package.json").unwrap();
+
+    assert!(basis_core::glob_matches("astro.config.*", "astro.config.mjs").unwrap());
+    assert!(basis_core::glob_matches("astro.config.*", "astro.config.ts").unwrap());
+    assert!(!basis_core::glob_matches("astro.config.*", "src/astro.config.mjs").unwrap());
+
+    assert!(
+        basis_core::glob_matches("node_modules/astro/**", "node_modules/astro/package.json")
+            .unwrap()
+    );
+    assert!(
+        basis_core::glob_matches(
+            "node_modules/astro/**",
+            "node_modules/astro/dist/core/index.js"
+        )
+        .unwrap()
+    );
+    assert!(
+        !basis_core::glob_matches("node_modules/astro/**", "node_modules/react/package.json")
+            .unwrap()
+    );
+
+    assert!(basis_core::glob_matches("package.json", "package.json").unwrap());
+    assert!(basis_core::glob_matches("package.json", "./package.json").unwrap());
+    assert!(!basis_core::glob_matches("package.json", "sub/package.json").unwrap());
+
+    assert!(matches!(
+        basis_core::validate_glob("../etc/passwd"),
+        Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            ..
+        })
+    ));
+    assert!(matches!(
+        basis_core::glob_matches("../etc/passwd", "etc/passwd"),
+        Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            ..
+        })
+    ));
+    assert!(matches!(
+        basis_core::glob_matches("src\\main.rs", "src/main.rs"),
+        Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::FilesystemGlob,
+            ..
+        })
+    ));
+}

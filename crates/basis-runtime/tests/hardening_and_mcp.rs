@@ -186,6 +186,7 @@ done("Detected external disk mutation cascade on derived:port")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config: BasisConfig::default(),
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
@@ -251,6 +252,7 @@ done("Recovered cleanly after partial write rollback")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config: BasisConfig::default(),
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
@@ -352,6 +354,7 @@ done("done-B")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config: BasisConfig::default(),
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
@@ -515,6 +518,7 @@ done("MCP discovery, echo, and gated deploy verified")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config,
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
@@ -615,6 +619,7 @@ require("skills.spin")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config: BasisConfig::default(),
             vm_config: VmConfig {
                 memory_limit_bytes: 16 * 1024 * 1024,
@@ -703,6 +708,7 @@ done("Hygiene and epitaph checks complete")
             store_root: store_dir.path().to_path_buf(),
             workspace_root: ws_dir.path().to_path_buf(),
             config_base_dir: ws_dir.path().to_path_buf(),
+            projections_dir: None,
             basis_config: cfg,
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
@@ -728,15 +734,20 @@ done("Hygiene and epitaph checks complete")
     let viewports = llm.seen_viewports();
     assert_eq!(viewports.len(), 3);
 
-    // Turn 2 Viewport: includes ephemeral ref pin, persistent big pin, turn ages, and soft size warning!
-    assert!(viewports[1].pinned_lenses.contains("file:ref.txt"));
-    assert!(viewports[1].pinned_lenses.contains("ephemeral"));
+    // Turn 2 Viewport: ephemeral ref pin lives in Section 3 (dynamic_state) so Section 2 stays
+    // cache-stable; persistent big pin stays in Section 2, with turn ages and soft size warning!
+    assert!(!viewports[1].pinned_lenses.contains("file:ref.txt"));
+    assert!(viewports[1].pinned_lenses.contains("file:big.txt"));
+    assert!(viewports[1].dynamic_state.contains("### Ephemeral Lenses"));
+    assert!(viewports[1].dynamic_state.contains("file:ref.txt"));
+    assert!(viewports[1].dynamic_state.contains("ephemeral"));
     assert!(viewports[1].dynamic_state.contains("Pinned Lens Hygiene"));
     assert!(viewports[1].dynamic_state.contains("age=1t"));
     assert!(viewports[1].dynamic_state.contains("WARNING: pinned cell 'file:big.txt'"));
 
-    // Turn 3 Viewport: ephemeral pin on file:ref.txt was auto-unpinned!
-    assert!(!viewports[2].pinned_lenses.contains("file:ref.txt"));
+    // Turn 3 Viewport: ephemeral pin on file:ref.txt was auto-unpinned and Section 2 is unchanged!
+    assert_eq!(viewports[1].pinned_lenses, viewports[2].pinned_lenses);
+    assert!(!viewports[2].dynamic_state.contains("### Ephemeral Lenses"));
     assert!(viewports[2].pinned_lenses.contains("file:big.txt"));
 
     // Epitaph cell persisted in store.

@@ -11,7 +11,7 @@ use basis_store::{BasisStore, QueryFilter, StoreError};
 use mlua::{Lua, LuaSerdeExt, MultiValue, RegistryKey, Scope, Table, Value};
 
 use crate::host::{ActionRequest, HostCallbacks, OracleRequest, SpawnHandle, SpawnRequest};
-use crate::vm::{SyscallRecord, TurnOutcome};
+use crate::vm::{SyscallRecord, TurnOutcome, TurnTrace};
 use crate::VmError;
 
 /// Internal error wrapper carrying an owned [`VmError`] directly through `mlua`'s
@@ -95,6 +95,9 @@ pub(crate) struct TurnContext<'a, 'h> {
     pub(crate) unpinned_lenses: Vec<CellId>,
     pub(crate) replies: Vec<String>,
     pub(crate) done_cell: Option<Cell>,
+    pub(crate) fresh_observations: Vec<CellId>,
+    pub(crate) touched_paths: Vec<String>,
+    pub(crate) invoked_actions: Vec<String>,
     pub(crate) pending_approval: Option<(String, serde_json::Value)>,
     pub(crate) skill_cache: BTreeMap<String, RegistryKey>,
     pub(crate) loading_skills: BTreeSet<String>,
@@ -115,6 +118,9 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             unpinned_lenses: Vec::new(),
             replies: Vec::new(),
             done_cell: None,
+            fresh_observations: Vec::new(),
+            touched_paths: Vec::new(),
+            invoked_actions: Vec::new(),
             pending_approval: None,
             skill_cache: BTreeMap::new(),
             loading_skills: BTreeSet::new(),
@@ -129,6 +135,30 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             unpinned_lenses: self.unpinned_lenses,
             replies: self.replies,
             done_cell: self.done_cell,
+            fresh_observations: self.fresh_observations,
+            touched_paths: self.touched_paths,
+            invoked_actions: self.invoked_actions,
+        }
+    }
+
+    pub(crate) fn into_trace(self) -> TurnTrace {
+        TurnTrace {
+            syscalls: self.syscalls,
+            touched_paths: self.touched_paths,
+            invoked_actions: self.invoked_actions,
+        }
+    }
+
+    fn record_invoked_action(&mut self, action: &str) {
+        if !self.invoked_actions.iter().any(|a| a == action) {
+            self.invoked_actions.push(action.to_owned());
+        }
+    }
+
+    fn record_touched_path(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() && !self.touched_paths.iter().any(|p| p == trimmed) {
+            self.touched_paths.push(trimmed.to_owned());
         }
     }
 
@@ -622,7 +652,14 @@ fn syscall_act(
 
     let detail = format_act_syscall_detail(&action, &args_json);
     c.record_syscall("act", detail);
+    c.record_invoked_action(&action);
+    if matches!(action.as_str(), "read_file" | "write_file" | "edit_file") {
+        if let Some(path) = args_json.get("path").and_then(serde_json::Value::as_str) {
+            c.record_touched_path(path);
+        }
+    }
 
+    let is_fresh_observation = !matches!(action.as_str(), "write_file" | "edit_file");
     let request = ActionRequest {
         action,
         args: args_json,
@@ -639,6 +676,9 @@ fn syscall_act(
     let cell = c
         .store
         .put_observed(output.key, &output.payload, Vec::new())?;
+    if is_fresh_observation {
+        c.fresh_observations.push(cell.id());
+    }
     // Auto-register the observed cell in the active turn read set so subsequent `put()`
     // calls inherit provenance automatically (no redundant `get(cell.id)` required).
     let _ = c.store.get(cell.id())?;

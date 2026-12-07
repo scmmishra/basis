@@ -65,6 +65,7 @@ async fn launch() -> Result<(), String> {
             store_root: store_dir,
             workspace_root: PathBuf::from(&cwd),
             config_base_dir: PathBuf::from(&cwd),
+            projections_dir: None,
             basis_config: config.clone(),
             vm_config: VmConfig::default(),
             sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
