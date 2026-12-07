@@ -86,6 +86,44 @@ pub enum ShellSandboxMode {
     AllowUnsandboxedFallback,
 }
 
+/// Filesystem writability enforced inside the OS sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxFsMode {
+    /// Workspace mounted read-only; only ephemeral scratch dir (`$TMPDIR`) and `/dev/null` are writable.
+    ReadOnly,
+    /// Active timeline's workspace overlay is writable (`.basis/` stays read-only).
+    WritableOverlay,
+}
+
+/// Network boundary enforced inside the OS sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxNetMode {
+    /// Completely offline (`(deny network*)` on macOS, `--unshare-net` on Linux).
+    Offline,
+    /// Outbound HTTP/HTTPS routed strictly through the host-owned localhost proxy on `port`.
+    ProxyOnly { port: u16 },
+    /// Unrestricted outbound network (used only for legacy explicit `network = true` scoped actions).
+    Unrestricted,
+}
+
+/// Returns `true` if a supported OS sandbox binary (`sandbox-exec` on macOS, `bwrap` on Linux)
+/// is available on this host.
+#[must_use]
+pub(crate) fn os_sandbox_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        command_exists("bwrap")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Captured output from a bounded subprocess execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -100,8 +138,9 @@ pub struct CommandOutput {
 /// - Runs the child in its own Unix process group so timeouts kill grandchildren too
 ///   and never hang waiting on orphaned pipe writers.
 /// - When `sandboxed` is `true`, wraps execution in macOS `sandbox-exec` (Seatbelt)
-///   restricting writes to `overlay_dir` (excluding `.basis/`), denying network, and
-///   denying reads to the Anthropic credentials directory; or Linux `bwrap` when available.
+///   or Linux `bwrap` enforcing `fs_mode` and `net_mode` while denying reads to host
+///   credential directories and keeping `.basis/` read-only.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_command_bounded(
     program: &str,
     args: &[String],
@@ -109,7 +148,8 @@ pub(crate) fn run_command_bounded(
     timeout_secs: u64,
     sandbox_mode: ShellSandboxMode,
     sandboxed: bool,
-    allow_network: bool,
+    fs_mode: SandboxFsMode,
+    net_mode: SandboxNetMode,
 ) -> Result<CommandOutput, HostError> {
     let scratch = if sandboxed {
         Some(SandboxScratch::create()?)
@@ -124,7 +164,8 @@ pub(crate) fn run_command_bounded(
             overlay_dir,
             scratch.as_ref().map(SandboxScratch::path),
             sandbox_mode,
-            allow_network,
+            fs_mode,
+            net_mode,
         )?
     } else {
         let mut c = Command::new(program);
@@ -138,6 +179,19 @@ pub(crate) fn run_command_bounded(
             .env("NPM_CONFIG_CACHE", s.npm_cache_dir())
             .env("npm_config_cache", s.npm_cache_dir())
             .env("XDG_CACHE_HOME", s.xdg_cache_dir());
+    }
+    if let SandboxNetMode::ProxyOnly { port } = net_mode {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .env("npm_config_proxy", &proxy_url)
+            .env("npm_config_https_proxy", &proxy_url);
     }
 
     cmd.current_dir(overlay_dir)
@@ -260,12 +314,13 @@ fn build_sandboxed_command(
     overlay_dir: &Path,
     scratch_dir: Option<&Path>,
     mode: ShellSandboxMode,
-    allow_network: bool,
+    fs_mode: SandboxFsMode,
+    net_mode: SandboxNetMode,
 ) -> Result<Command, HostError> {
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").is_file() {
-            let profile = macos_seatbelt_profile(overlay_dir, scratch_dir, allow_network);
+            let profile = macos_seatbelt_profile(overlay_dir, scratch_dir, fs_mode, net_mode);
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg(program).args(args);
             return Ok(cmd);
@@ -288,10 +343,11 @@ fn build_sandboxed_command(
             let mut cmd = Command::new("bwrap");
             cmd.args(["--ro-bind", "/", "/"])
                 .args(["--dev", "/dev"])
-                .args(["--proc", "/proc"])
-                .arg("--bind")
-                .arg(overlay_dir)
-                .arg(overlay_dir);
+                .args(["--proc", "/proc"]);
+
+            if matches!(fs_mode, SandboxFsMode::WritableOverlay) {
+                cmd.arg("--bind").arg(overlay_dir).arg(overlay_dir);
+            }
 
             if let Some(scratch) = scratch_dir {
                 cmd.arg("--bind").arg(scratch).arg(scratch);
@@ -307,7 +363,7 @@ fn build_sandboxed_command(
                 }
             }
 
-            if !allow_network {
+            if matches!(net_mode, SandboxNetMode::Offline) {
                 cmd.arg("--unshare-net");
             }
             cmd.arg("--chdir")
@@ -331,7 +387,7 @@ fn build_sandboxed_command(
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (scratch_dir, allow_network);
+        let _ = (scratch_dir, fs_mode, net_mode);
         match mode {
             ShellSandboxMode::Enforce => Err(HostError::SandboxUnavailable(
                 "OS sandboxing is only supported on macOS and Linux".to_owned(),
@@ -349,7 +405,8 @@ fn build_sandboxed_command(
 fn macos_seatbelt_profile(
     overlay_dir: &Path,
     scratch_dir: Option<&Path>,
-    allow_network: bool,
+    fs_mode: SandboxFsMode,
+    net_mode: SandboxNetMode,
 ) -> String {
     let escaped_overlay = escape_seatbelt_path(overlay_dir);
     let escaped_basis = escape_seatbelt_path(&overlay_dir.join(".basis"));
@@ -360,10 +417,19 @@ fn macos_seatbelt_profile(
         deny_reads.push_str(&format!("(deny file-read* (subpath \"{escaped}\"))\n"));
     }
 
-    let network_rule = if allow_network {
-        ""
-    } else {
-        "(deny network*)\n"
+    let network_rule = match net_mode {
+        SandboxNetMode::Offline => "(deny network*)\n".to_owned(),
+        SandboxNetMode::ProxyOnly { port } => format!(
+            "(deny network*)\n(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ),
+        SandboxNetMode::Unrestricted => String::new(),
+    };
+
+    let overlay_write_rule = match fs_mode {
+        SandboxFsMode::ReadOnly => String::new(),
+        SandboxFsMode::WritableOverlay => {
+            format!("(allow file-write* (subpath \"{escaped_overlay}\"))\n")
+        }
     };
 
     let scratch_rule = match scratch_dir {
@@ -380,7 +446,7 @@ fn macos_seatbelt_profile(
          {deny_reads}\
          {network_rule}\
          (deny file-write*)\n\
-         (allow file-write* (subpath \"{escaped_overlay}\"))\n\
+         {overlay_write_rule}\
          {scratch_rule}\
          (deny file-write* (subpath \"{escaped_basis}\"))\n\
          (allow file-write* (literal \"/dev/null\"))\n"

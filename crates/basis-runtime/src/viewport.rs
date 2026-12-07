@@ -21,7 +21,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
    - End with `reply(text)` to answer the user and pause for input (prefer `reply()` in interactive sessions).
    - End with `done(summary)` to finish a subagent or terminate the session.
    - Emit neither to take another autonomous turn (`Continue`).
-6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|rules|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. In sandboxed `shell`, write scratch files under `$TMPDIR` (never `/tmp`). If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
+6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=off|hosts[...]|all`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. In sandboxed `shell`, write scratch files under `$TMPDIR` (never `/tmp`). If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
 
 ## Guest Luau Syscall API
 - `Cell`: `{ id, key, provenance, value, depends_on, receipt }` (`provenance`: `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
@@ -33,7 +33,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
   - `read_file`: `{ path [, offset, limit] }` -> `{ path, content, blake3, total_lines, offset, limit }`
   - `write_file`: `{ path, content }` -> `{ path, bytes_written, blake3 }`
   - `edit_file`: `{ path, old_str, new_str [, replace_all] }` -> `{ path, replacements, blake3 }`
-  - `shell`: `{ cmd [, timeout_secs] }` -> `{ stdout, stderr, exit_code }`
+  - `shell`: `{ cmd [, mode = "ro" | "rw", net = false | true, hosts = { ... }, timeout_secs] }` -> `{ stdout, stderr, exit_code [, blocked_hosts] }` (`mode = "ro"` default mounts workspace read-only & offline, auto-approved; use `mode = "rw"` for workspace writes—auto inside `fork()`, human on `main`—and `net = true` for host-proxied network)
   - Discover configured/MCP actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
@@ -155,15 +155,14 @@ impl ViewportState {
 }
 
 /// Effective outbound network state for `act("shell", ...)` surfaced in the Viewport header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellNetworkState {
-    /// Global `[actions.shell] network = true` with non-empty `network_hosts`.
-    On,
-    /// Global `network = false`, with at least one `[[actions.shell.rules]]` enabling `network = true`
-    /// and non-empty `network_hosts`.
-    Rules,
     /// No shell network permitted (offline or attenuated timeline without `network_hosts`).
     Off,
+    /// Host-proxied network with auto-approved host patterns (`[network].auto_hosts`).
+    Hosts(Vec<String>),
+    /// Broad host-proxied network permitted (subject to `net_approval` & `CapabilitySet.network_hosts`).
+    All,
 }
 
 /// Inputs for the uncached dynamic turn-state section.
@@ -486,10 +485,10 @@ fn format_dynamic_state(
     } else {
         "rw"
     };
-    let net_str = match dynamic.shell_network {
-        ShellNetworkState::On => "on",
-        ShellNetworkState::Rules => "rules",
-        ShellNetworkState::Off => "off",
+    let net_str = match &dynamic.shell_network {
+        ShellNetworkState::Off => "off".to_owned(),
+        ShellNetworkState::Hosts(hosts) => format!("hosts[{}]", hosts.join(", ")),
+        ShellNetworkState::All => "all".to_owned(),
     };
     let mut sandbox_line = format!("Sandbox: mode={mode_str} shell_net={net_str}");
     if !dynamic.extra_actions.is_empty() {

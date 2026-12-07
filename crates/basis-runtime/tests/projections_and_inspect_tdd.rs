@@ -451,12 +451,7 @@ async fn anti_blind_parse_guardrail_auto_pins_unpinned_observations_once() {
         "read_file".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Auto,
-            command: None,
-            driver: None,
-            description: None,
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
 

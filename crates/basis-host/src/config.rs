@@ -70,6 +70,33 @@ pub enum ApprovalPolicy {
     Deny,
 }
 
+impl ApprovalPolicy {
+    /// Returns the stricter of `self` and `other` (`Deny > Human > Auto`).
+    #[must_use]
+    pub const fn strictest(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::Human, _) | (_, Self::Human) => Self::Human,
+            (Self::Auto, Self::Auto) => Self::Auto,
+        }
+    }
+}
+
+/// Top-level `[network]` capability policy in `basis.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// Hosts permitted automatically when `act("shell", { ..., net = true })` runs
+    /// (enforced by the Rust host HTTP/CONNECT proxy + OS sandbox).
+    #[serde(default)]
+    pub auto_hosts: Vec<String>,
+    /// Hard deny list (always returns 403 even if approved or wildcarded).
+    #[serde(default)]
+    pub deny_hosts: Vec<String>,
+    /// Allow connecting to loopback IPs (`127.0.0.0/8`, `::1`). Defaults to `false` (SSRF protection).
+    #[serde(default)]
+    pub allow_loopback: bool,
+}
+
 fn default_action_approval() -> ApprovalPolicy {
     ApprovalPolicy::Human
 }
@@ -89,21 +116,6 @@ pub struct McpServerConfig {
     /// Hard per-request JSON-RPC timeout in seconds.
     #[serde(default = "default_mcp_timeout_secs")]
     pub timeout_secs: u64,
-}
-
-/// Per-command approval and network override rule under `[[actions.shell.rules]]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShellRuleConfig {
-    /// Command prefix patterns matched against parsed tokens (e.g. `"ls"`, `"git status"`, `"npm view"`).
-    #[serde(rename = "match")]
-    pub patterns: Vec<String>,
-    /// Approval policy when matched (`auto`, `human`, or `deny`). Defaults to `human`.
-    #[serde(default = "default_action_approval")]
-    pub approval: ApprovalPolicy,
-    /// Opt-in outbound network access for matching commands (defaults to `false`).
-    /// Still requires non-empty `CapabilitySet.network_hosts` on the active timeline.
-    #[serde(default)]
-    pub network: bool,
 }
 
 /// Configuration for a scoped, MCP-backed, or overridden action under `[actions.<name>]`.
@@ -128,9 +140,36 @@ pub struct ActionConfig {
     /// Also requires non-empty `network_hosts` on the active timeline's `CapabilitySet`.
     #[serde(default)]
     pub network: bool,
-    /// Per-command routing rules (valid only under `[actions.shell]`).
+    /// Effect-scoped approval for `shell` with `mode = "ro"` (valid only under `[actions.shell]`).
     #[serde(default)]
-    pub rules: Vec<ShellRuleConfig>,
+    pub ro_approval: Option<ApprovalPolicy>,
+    /// Effect-scoped approval for `shell` with `mode = "rw"` on `main` (valid only under `[actions.shell]`).
+    #[serde(default)]
+    pub rw_approval: Option<ApprovalPolicy>,
+    /// Effect-scoped approval for `shell` with `mode = "rw"` inside a CoW fork (valid only under `[actions.shell]`).
+    #[serde(default)]
+    pub rw_fork_approval: Option<ApprovalPolicy>,
+    /// Effect-scoped approval for `shell` with `net = true` targeting hosts outside `[network].auto_hosts`
+    /// (valid only under `[actions.shell]`).
+    #[serde(default)]
+    pub net_approval: Option<ApprovalPolicy>,
+}
+
+impl Default for ActionConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            driver: None,
+            description: None,
+            approval: default_action_approval(),
+            timeout_secs: None,
+            network: false,
+            ro_approval: None,
+            rw_approval: None,
+            rw_fork_approval: None,
+            net_approval: None,
+        }
+    }
 }
 
 impl ActionConfig {
@@ -219,6 +258,8 @@ pub struct BasisConfig {
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
     pub actions: BTreeMap<String, ActionConfig>,
@@ -240,8 +281,19 @@ impl BasisConfig {
         Ok(cfg)
     }
 
-    /// Validates structural invariants across configured MCP servers, actions, and oracles.
+    /// Validates structural invariants across configured network hosts, MCP servers, actions, and oracles.
     pub fn validate(&self) -> Result<(), HostError> {
+        for pat in &self.network.auto_hosts {
+            basis_core::validate_host_pattern(pat).map_err(|e| {
+                HostError::ConfigInvalid(format!("network.auto_hosts invalid pattern '{pat}': {e}"))
+            })?;
+        }
+        for pat in &self.network.deny_hosts {
+            basis_core::validate_host_pattern(pat).map_err(|e| {
+                HostError::ConfigInvalid(format!("network.deny_hosts invalid pattern '{pat}': {e}"))
+            })?;
+        }
+
         for (name, server) in &self.mcp_servers {
             if name.trim().is_empty() {
                 return Err(HostError::ConfigInvalid(
@@ -292,26 +344,15 @@ impl BasisConfig {
                     )));
                 }
             }
-            if !action.rules.is_empty() {
-                if name != "shell" {
-                    return Err(HostError::ConfigInvalid(format!(
-                        "action '{name}' may not declare 'rules' (only [actions.shell] supports rules)"
-                    )));
-                }
-                for (idx, rule) in action.rules.iter().enumerate() {
-                    if rule.patterns.is_empty() {
-                        return Err(HostError::ConfigInvalid(format!(
-                            "actions.shell.rules[{idx}] must have a non-empty 'match' array"
-                        )));
-                    }
-                    for pat in &rule.patterns {
-                        if pat.split_whitespace().next().is_none() {
-                            return Err(HostError::ConfigInvalid(format!(
-                                "actions.shell.rules[{idx}] contains an empty or whitespace-only match pattern"
-                            )));
-                        }
-                    }
-                }
+            if name != "shell"
+                && (action.ro_approval.is_some()
+                    || action.rw_approval.is_some()
+                    || action.rw_fork_approval.is_some()
+                    || action.net_approval.is_some())
+            {
+                return Err(HostError::ConfigInvalid(format!(
+                    "action '{name}' may not declare shell effect approvals (ro_approval/rw_approval/rw_fork_approval/net_approval are valid only under [actions.shell])"
+                )));
             }
         }
 
@@ -359,48 +400,78 @@ impl BasisConfig {
         self.actions.get(action).is_some_and(|c| c.network)
     }
 
-    /// Returns `true` if any configured action in `basis.toml` sets `network = true`
-    /// or any `[[actions.shell.rules]]` rule enables `network = true`.
+    /// Configured approval policy for `shell` with `mode = "ro"` (assuming OS sandbox is active).
+    ///
+    /// Legacy `[actions.shell] approval = "deny"` denies all shell modes. Otherwise defaults
+    /// to `Auto` because the OS sandbox enforces read-only workspace + offline execution.
+    #[must_use]
+    pub fn shell_ro_approval(&self) -> ApprovalPolicy {
+        let Some(cfg) = self.actions.get("shell") else {
+            return ApprovalPolicy::Auto;
+        };
+        if matches!(cfg.approval, ApprovalPolicy::Deny) {
+            return ApprovalPolicy::Deny;
+        }
+        cfg.ro_approval.unwrap_or(ApprovalPolicy::Auto)
+    }
+
+    /// Effective approval policy for `shell` with `mode = "ro"`, applying the fail-closed
+    /// downgrade to `Human` if the OS sandbox is unavailable on this host.
+    #[must_use]
+    pub fn effective_shell_ro_approval(&self, os_sandbox_available: bool) -> ApprovalPolicy {
+        let base = self.shell_ro_approval();
+        if !os_sandbox_available && matches!(base, ApprovalPolicy::Auto) {
+            ApprovalPolicy::Human
+        } else {
+            base
+        }
+    }
+
+    /// Configured approval policy for `shell` with `mode = "rw"` on `main` (`is_fork == false`)
+    /// or inside an isolated CoW fork (`is_fork == true`).
+    #[must_use]
+    pub fn shell_rw_approval(&self, is_fork: bool) -> ApprovalPolicy {
+        let Some(cfg) = self.actions.get("shell") else {
+            return if is_fork {
+                ApprovalPolicy::Auto
+            } else {
+                ApprovalPolicy::Human
+            };
+        };
+        if matches!(cfg.approval, ApprovalPolicy::Deny) {
+            return ApprovalPolicy::Deny;
+        }
+        if is_fork {
+            cfg.rw_fork_approval.unwrap_or(ApprovalPolicy::Auto)
+        } else {
+            cfg.rw_approval.unwrap_or(cfg.approval)
+        }
+    }
+
+    /// Configured approval policy for `shell` with `net = true` when targeting hosts
+    /// outside `[network].auto_hosts`.
+    #[must_use]
+    pub fn shell_net_approval(&self) -> ApprovalPolicy {
+        let Some(cfg) = self.actions.get("shell") else {
+            return ApprovalPolicy::Human;
+        };
+        if matches!(cfg.approval, ApprovalPolicy::Deny) {
+            return ApprovalPolicy::Deny;
+        }
+        cfg.net_approval.unwrap_or(if cfg.network {
+            ApprovalPolicy::Auto
+        } else {
+            ApprovalPolicy::Human
+        })
+    }
+
+    /// Returns `true` if any action sets `network = true`, `[network].auto_hosts` is non-empty,
+    /// or `actions.shell` permits network requests (`shell_net_approval() != Deny`).
     #[must_use]
     pub fn has_any_network_action(&self) -> bool {
-        self.actions.values().any(|c| c.network) || self.has_shell_network_rules()
-    }
-
-    /// Returns `true` if any `[[actions.shell.rules]]` rule sets `network = true`.
-    #[must_use]
-    pub fn has_shell_network_rules(&self) -> bool {
-        self.shell_rules().iter().any(|r| r.network)
-    }
-
-    /// Returns the configured `[[actions.shell.rules]]` slice (empty if none configured).
-    #[must_use]
-    pub fn shell_rules(&self) -> &[ShellRuleConfig] {
-        self.actions
-            .get("shell")
-            .map(|c| c.rules.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Returns up to `max_samples` representative command patterns from `[[actions.shell.rules]]`
-    /// rules that enable `network = true` (used in capability discovery descriptions).
-    #[must_use]
-    pub fn shell_network_rule_samples(&self, max_samples: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        for rule in self.shell_rules() {
-            if !rule.network {
-                continue;
-            }
-            for pat in &rule.patterns {
-                let trimmed = pat.trim();
-                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                    out.push(trimmed.to_owned());
-                    if out.len() >= max_samples {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
+        self.actions.values().any(|c| c.network)
+            || !self.network.auto_hosts.is_empty()
+            || !matches!(self.shell_net_approval(), ApprovalPolicy::Deny)
     }
 }
 

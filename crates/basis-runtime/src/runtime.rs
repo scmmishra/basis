@@ -597,12 +597,34 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let active_name = self.store.active_timeline().name().to_owned();
         let caps = self.store.active_timeline().capabilities();
         let has_net_cap = !caps.network_hosts.is_empty();
-        let shell_network = if self.config.allows_network("shell") && has_net_cap {
-            ShellNetworkState::On
-        } else if self.config.has_shell_network_rules() && has_net_cap {
-            ShellNetworkState::Rules
-        } else {
+        let effective_auto_hosts: Vec<String> = self
+            .config
+            .network
+            .auto_hosts
+            .iter()
+            .filter(|h| {
+                caps.covers_network_host_pattern(h)
+                    && !self
+                        .config
+                        .network
+                        .deny_hosts
+                        .iter()
+                        .any(|d| basis_core::host_pattern_covers(d, h).unwrap_or(false))
+            })
+            .cloned()
+            .collect();
+        let shell_net_allowed = has_net_cap
+            && (!effective_auto_hosts.is_empty()
+                || !matches!(
+                    self.config.shell_net_approval(),
+                    basis_host::ApprovalPolicy::Deny
+                ));
+        let shell_network = if !shell_net_allowed {
             ShellNetworkState::Off
+        } else if !effective_auto_hosts.is_empty() {
+            ShellNetworkState::Hosts(effective_auto_hosts)
+        } else {
+            ShellNetworkState::All
         };
         let extra_actions: Vec<String> = self
             .config
@@ -1978,8 +2000,16 @@ pub fn default_interactive_capabilities(config: &BasisConfig) -> CapabilitySet {
     }
     let oracles: BTreeSet<String> = config.oracles.keys().cloned().collect();
     let mut network_hosts = BTreeSet::new();
-    if config.has_any_network_action() {
+    if !matches!(
+        config.shell_net_approval(),
+        basis_host::ApprovalPolicy::Deny
+    ) || config.actions.values().any(|c| c.network)
+    {
         network_hosts.insert("*".to_owned());
+    } else {
+        for host in &config.network.auto_hosts {
+            network_hosts.insert(host.clone());
+        }
     }
 
     CapabilitySet {

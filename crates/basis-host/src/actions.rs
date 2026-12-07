@@ -13,9 +13,12 @@ use serde_json::json;
 
 use crate::config::{ApprovalPolicy, BasisConfig};
 use crate::mcp::McpManager;
+use crate::net_proxy::{HostNetworkProxy, ProxyPolicy};
 use crate::overlay::OverlayManager;
-use crate::process::{run_command_bounded, substitute_argv_template, ShellSandboxMode};
-use crate::shell_rules::evaluate_shell_policy;
+use crate::process::{
+    os_sandbox_available, run_command_bounded, substitute_argv_template, SandboxFsMode,
+    SandboxNetMode, ShellSandboxMode,
+};
 use crate::HostError;
 
 const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
@@ -44,6 +47,7 @@ pub struct HostActionDriver {
     overlays: Arc<Mutex<OverlayManager>>,
     active_timeline: Arc<Mutex<String>>,
     sandbox_mode: ShellSandboxMode,
+    os_sandbox_available: bool,
     mcp: Arc<Mutex<McpManager>>,
     mutations: Vec<FileMutation>,
     pre_approved_calls: Vec<(String, Option<serde_json::Value>)>,
@@ -77,10 +81,19 @@ impl HostActionDriver {
             overlays,
             active_timeline,
             sandbox_mode,
+            os_sandbox_available: os_sandbox_available(),
             mcp,
             mutations: Vec::new(),
             pre_approved_calls: Vec::new(),
         }
+    }
+
+    /// Treats OS sandboxing as unavailable on this driver (stricter only: downgrades
+    /// `mode = "ro"` auto-approval to `Human` so fallback never silently auto-runs).
+    #[must_use]
+    pub fn force_sandbox_unavailable(mut self) -> Self {
+        self.os_sandbox_available = false;
+        self
     }
 
     /// Grants one-time human approval for the next execution of `action` (any arguments).
@@ -122,59 +135,56 @@ impl HostActionDriver {
             });
         }
 
-        // 2. basis.toml approval policy gate (command-level routing for `shell`).
-        let shell_decision = if request.action == "shell" {
-            let cmd_opt = request
-                .args
-                .get("command")
-                .or_else(|| request.args.get("cmd"))
-                .and_then(serde_json::Value::as_str);
-            cmd_opt.map(|cmd| evaluate_shell_policy(&self.config, cmd))
-        } else {
-            None
-        };
-        let effective_approval = shell_decision
-            .map(|d| d.approval)
-            .unwrap_or_else(|| self.config.approval_for(&request.action));
+        // 2. For `shell`, parse effect arguments and check capabilities BEFORE approval.
+        if request.action == "shell" {
+            return self.execute_shell_request(request, capabilities);
+        }
 
-        match effective_approval {
-            ApprovalPolicy::Auto => {}
+        // 3. basis.toml approval policy gate for non-shell actions.
+        self.enforce_approval_policy(
+            self.config.approval_for(&request.action),
+            &request.action,
+            &request.args,
+        )?;
+
+        // 4. Dispatch built-ins or configured scoped/MCP actions.
+        match request.action.as_str() {
+            "read_file" => self.exec_read_file(&request.args, capabilities),
+            "write_file" => self.exec_write_file(&request.args, capabilities),
+            "edit_file" => self.exec_edit_file(&request.args, capabilities),
+            other => self.exec_scoped_action(other, &request.args, capabilities),
+        }
+    }
+
+    fn enforce_approval_policy(
+        &mut self,
+        policy: ApprovalPolicy,
+        action: &str,
+        args: &serde_json::Value,
+    ) -> Result<(), HostError> {
+        match policy {
+            ApprovalPolicy::Auto => Ok(()),
             ApprovalPolicy::Human => {
                 let matched_idx = self.pre_approved_calls.iter().position(|(act, expected)| {
-                    act == &request.action
+                    act == action
                         && match expected {
-                            Some(exp_args) => exp_args == &request.args,
+                            Some(exp_args) => exp_args == args,
                             None => true,
                         }
                 });
                 if let Some(idx) = matched_idx {
                     self.pre_approved_calls.remove(idx);
+                    Ok(())
                 } else {
-                    return Err(HostError::ApprovalRequired {
-                        action: request.action.clone(),
-                        args: request.args.clone(),
-                    });
+                    Err(HostError::ApprovalRequired {
+                        action: action.to_owned(),
+                        args: args.clone(),
+                    })
                 }
             }
-            ApprovalPolicy::Deny => {
-                return Err(HostError::ActionDenied {
-                    action: request.action.clone(),
-                });
-            }
-        }
-
-        // 3. Dispatch built-ins or configured scoped/MCP actions.
-        match request.action.as_str() {
-            "read_file" => self.exec_read_file(&request.args, capabilities),
-            "write_file" => self.exec_write_file(&request.args, capabilities),
-            "edit_file" => self.exec_edit_file(&request.args, capabilities),
-            "shell" => {
-                let rule_network = shell_decision
-                    .map(|d| d.network)
-                    .unwrap_or_else(|| self.config.allows_network("shell"));
-                self.exec_shell(&request.args, capabilities, rule_network)
-            }
-            other => self.exec_scoped_action(other, &request.args, capabilities),
+            ApprovalPolicy::Deny => Err(HostError::ActionDenied {
+                action: action.to_owned(),
+            }),
         }
     }
 
@@ -401,12 +411,12 @@ impl HostActionDriver {
         })
     }
 
-    fn exec_shell(
-        &self,
-        args: &serde_json::Value,
+    fn execute_shell_request(
+        &mut self,
+        request: &ActionRequest,
         capabilities: &CapabilitySet,
-        rule_allows_network: bool,
     ) -> Result<ActionOutput, HostError> {
+        let args = &request.args;
         let command_str = match args.get("command").or_else(|| args.get("cmd")) {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.as_str(),
             _ => {
@@ -416,18 +426,52 @@ impl HostActionDriver {
             }
         };
 
-        let timeline = self.current_timeline()?;
-        if timeline != "main" {
-            if let Some(subcmd) = detect_mutating_git_subcommand(command_str) {
-                let verb = format!("git_{subcmd}");
-                if !capabilities.allows_act_verb(&verb) {
-                    return Err(HostError::CapabilityDenied {
-                        kind: CapabilityKind::ActVerb,
-                        target: verb,
-                    });
-                }
+        let fs_mode = match args.get("mode") {
+            None | Some(serde_json::Value::Null) => SandboxFsMode::ReadOnly,
+            Some(serde_json::Value::String(s)) if s == "ro" => SandboxFsMode::ReadOnly,
+            Some(serde_json::Value::String(s)) if s == "rw" => SandboxFsMode::WritableOverlay,
+            Some(_) => {
+                return Err(HostError::InvalidArgument(
+                    "shell 'mode' must be \"ro\" or \"rw\"".to_owned(),
+                ));
             }
-        }
+        };
+
+        let net_requested = opt_bool_arg(args, "net")?.unwrap_or(false);
+
+        let requested_hosts = match args.get("hosts") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(items)) => {
+                if !net_requested {
+                    return Err(HostError::InvalidArgument(
+                        "shell 'hosts' requires 'net = true'".to_owned(),
+                    ));
+                }
+                if items.is_empty() {
+                    return Err(HostError::InvalidArgument(
+                        "shell 'hosts' must be a non-empty array of host patterns".to_owned(),
+                    ));
+                }
+                let mut hosts = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(host_pat) = item.as_str() else {
+                        return Err(HostError::InvalidArgument(
+                            "shell 'hosts' entries must be strings".to_owned(),
+                        ));
+                    };
+                    basis_core::validate_host_pattern(host_pat).map_err(|e| {
+                        HostError::InvalidArgument(format!("invalid shell host pattern '{host_pat}': {e}"))
+                    })?;
+                    hosts.push(host_pat.to_owned());
+                }
+                Some(hosts)
+            }
+            Some(_) => {
+                return Err(HostError::InvalidArgument(
+                    "shell 'hosts' must be an array of host pattern strings".to_owned(),
+                ));
+            }
+        };
 
         let timeout_secs = match args.get("timeout_secs") {
             None | Some(serde_json::Value::Null) => self
@@ -440,10 +484,91 @@ impl HostActionDriver {
                 .as_u64()
                 .filter(|&n| n > 0)
                 .ok_or_else(|| {
-                    HostError::InvalidArgument("shell 'timeout_secs' must be a positive integer".to_owned())
+                    HostError::InvalidArgument(
+                        "shell 'timeout_secs' must be a positive integer".to_owned(),
+                    )
                 })?,
         };
 
+        let timeline = self.current_timeline()?;
+        let is_fork = timeline != "main";
+
+        // 1. Capability checks BEFORE approval gate (strict attenuation).
+        if is_fork {
+            if let Some(subcmd) = detect_mutating_git_subcommand(command_str) {
+                let verb = format!("git_{subcmd}");
+                if !capabilities.allows_act_verb(&verb) {
+                    return Err(HostError::CapabilityDenied {
+                        kind: CapabilityKind::ActVerb,
+                        target: verb,
+                    });
+                }
+            }
+        }
+
+        if net_requested {
+            if capabilities.network_hosts.is_empty() {
+                return Err(HostError::CapabilityDenied {
+                    kind: CapabilityKind::NetworkHost,
+                    target: "shell".to_owned(),
+                });
+            }
+            if let Some(ref req_hosts) = requested_hosts {
+                for host_pat in req_hosts {
+                    if !capabilities.covers_network_host_pattern(host_pat) {
+                        return Err(HostError::CapabilityDenied {
+                            kind: CapabilityKind::NetworkHost,
+                            target: host_pat.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Resolve filesystem + network effect policies (strictest wins: Deny > Human > Auto).
+        let fs_policy = match fs_mode {
+            SandboxFsMode::ReadOnly => self
+                .config
+                .effective_shell_ro_approval(self.os_sandbox_available),
+            SandboxFsMode::WritableOverlay => self.config.shell_rw_approval(is_fork),
+        };
+
+        let (net_policy, proxy_allowed_hosts) = if !net_requested {
+            (ApprovalPolicy::Auto, None)
+        } else if matches!(self.config.approval_for("shell"), ApprovalPolicy::Deny) {
+            (ApprovalPolicy::Deny, None)
+        } else if let Some(req_hosts) = requested_hosts {
+            let all_in_auto = req_hosts.iter().all(|req| {
+                !host_pattern_is_denied(req, &self.config.network.deny_hosts)
+                    && self
+                        .config
+                        .network
+                        .auto_hosts
+                        .iter()
+                        .any(|ah| basis_core::host_pattern_covers(ah, req).unwrap_or(false))
+            });
+            let policy = if all_in_auto {
+                ApprovalPolicy::Auto
+            } else {
+                self.config.shell_net_approval()
+            };
+            (policy, Some(req_hosts))
+        } else if !self.config.network.auto_hosts.is_empty() {
+            (
+                ApprovalPolicy::Auto,
+                Some(self.config.network.auto_hosts.clone()),
+            )
+        } else {
+            (
+                self.config.shell_net_approval(),
+                Some(capabilities.network_hosts.iter().cloned().collect()),
+            )
+        };
+
+        let effective_policy = fs_policy.strictest(net_policy);
+        self.enforce_approval_policy(effective_policy, &request.action, args)?;
+
+        // 3. Execute inside OS sandbox (with host-owned localhost proxy when `net = true`).
         let overlay_dir = {
             let overlays = self.overlays.lock().map_err(|_| {
                 HostError::InvalidArgument("overlay manager mutex poisoned".to_owned())
@@ -451,23 +576,56 @@ impl HostActionDriver {
             overlays.overlay_dir(&timeline)?.to_path_buf()
         };
 
-        let allow_network = rule_allows_network && !capabilities.network_hosts.is_empty();
         let shell_args = vec!["-c".to_owned(), command_str.to_owned()];
-        let out = run_command_bounded(
-            "/bin/sh",
-            &shell_args,
-            &overlay_dir,
-            timeout_secs,
-            self.sandbox_mode,
-            true,
-            allow_network,
-        )?;
+        let (out, blocked_hosts) = if let Some(allowed_hosts) = proxy_allowed_hosts {
+            let proxy = HostNetworkProxy::start(ProxyPolicy {
+                allowed_hosts,
+                deny_hosts: self.config.network.deny_hosts.clone(),
+                capabilities: capabilities.clone(),
+                allow_loopback: self.config.network.allow_loopback,
+            })?;
+            let net_mode = SandboxNetMode::ProxyOnly { port: proxy.port() };
+            let cmd_res = run_command_bounded(
+                "/bin/sh",
+                &shell_args,
+                &overlay_dir,
+                timeout_secs,
+                self.sandbox_mode,
+                true,
+                fs_mode,
+                net_mode,
+            );
+            let blocked = proxy.stop();
+            (cmd_res?, blocked)
+        } else {
+            let out = run_command_bounded(
+                "/bin/sh",
+                &shell_args,
+                &overlay_dir,
+                timeout_secs,
+                self.sandbox_mode,
+                true,
+                fs_mode,
+                SandboxNetMode::Offline,
+            )?;
+            (out, Vec::new())
+        };
 
-        let payload = serde_json::to_vec(&json!({
-            "stdout": String::from_utf8_lossy(&out.stdout),
-            "stderr": String::from_utf8_lossy(&out.stderr),
-            "exit_code": out.exit_code,
-        }))?;
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "stdout".to_owned(),
+            serde_json::Value::String(String::from_utf8_lossy(&out.stdout).into_owned()),
+        );
+        obj.insert(
+            "stderr".to_owned(),
+            serde_json::Value::String(String::from_utf8_lossy(&out.stderr).into_owned()),
+        );
+        obj.insert("exit_code".to_owned(), json!(out.exit_code));
+        if !blocked_hosts.is_empty() {
+            obj.insert("blocked_hosts".to_owned(), json!(blocked_hosts));
+        }
+
+        let payload = serde_json::to_vec(&serde_json::Value::Object(obj))?;
 
         Ok(ActionOutput {
             key: Some("shell:output".to_owned()),
@@ -530,6 +688,11 @@ impl HostActionDriver {
             overlays.overlay_dir(&timeline)?.to_path_buf()
         };
 
+        let net_mode = if cfg.network {
+            SandboxNetMode::Unrestricted
+        } else {
+            SandboxNetMode::Offline
+        };
         let out = run_command_bounded(
             program,
             rest,
@@ -537,7 +700,8 @@ impl HostActionDriver {
             cfg.effective_timeout_secs(),
             self.sandbox_mode,
             true,
-            cfg.network,
+            SandboxFsMode::WritableOverlay,
+            net_mode,
         )?;
 
         let payload = serde_json::to_vec(&json!({
@@ -573,16 +737,29 @@ impl ActionHandler for HostActionDriver {
         let mut seen = BTreeSet::new();
 
         let has_net_cap = !capabilities.network_hosts.is_empty();
-        let shell_desc = if self.config.allows_network("shell") && has_net_cap {
-            "Execute a bounded OS-sandboxed shell command inside the active overlay (network enabled)".to_owned()
-        } else if self.config.has_shell_network_rules() && has_net_cap {
-            let samples = self.config.shell_network_rule_samples(6);
+        let effective_auto_hosts: Vec<&str> = self
+            .config
+            .network
+            .auto_hosts
+            .iter()
+            .filter(|h| {
+                capabilities.covers_network_host_pattern(h)
+                    && !host_pattern_is_denied(h, &self.config.network.deny_hosts)
+            })
+            .map(String::as_str)
+            .collect();
+        let shell_net_possible = has_net_cap
+            && (!effective_auto_hosts.is_empty()
+                || !matches!(self.config.shell_net_approval(), ApprovalPolicy::Deny));
+        let shell_desc = if !shell_net_possible {
+            "Execute a bounded OS-sandboxed shell command (default mode=\"ro\", offline; mode=\"rw\" for workspace writes)".to_owned()
+        } else if !effective_auto_hosts.is_empty() {
             format!(
-                "Execute a bounded OS-sandboxed shell command inside the active overlay (rule-based network: {})",
-                samples.join(", ")
+                "Execute a bounded OS-sandboxed shell command (default mode=\"ro\"; net=true auto-allows: {}; pass hosts={{...}} for other hosts)",
+                effective_auto_hosts.join(", ")
             )
         } else {
-            "Execute a bounded OS-sandboxed shell command inside the active overlay (offline)".to_owned()
+            "Execute a bounded OS-sandboxed shell command (default mode=\"ro\"; net=true available via host proxy)".to_owned()
         };
 
         let builtins: [(&str, String, serde_json::Value); 4] = [
@@ -604,13 +781,25 @@ impl ActionHandler for HostActionDriver {
             (
                 "shell",
                 shell_desc,
-                json!({ "command": "string", "timeout_secs?": "integer" }),
+                json!({
+                    "cmd": "string",
+                    "mode?": "\"ro\" | \"rw\"",
+                    "net?": "boolean",
+                    "hosts?": "string[]",
+                    "timeout_secs?": "integer"
+                }),
             ),
         ];
 
         for (name, desc, schema) in builtins {
             if capabilities.allows_act_verb(name) && capability_pattern_matches(pattern, name) {
-                let approval = approval_str(self.config.approval_for(name));
+                let policy = if name == "shell" {
+                    self.config
+                        .effective_shell_ro_approval(self.os_sandbox_available)
+                } else {
+                    self.config.approval_for(name)
+                };
+                let approval = approval_str(policy);
                 seen.insert(name.to_owned());
                 results.push(CapabilitySchema {
                     name: name.to_owned(),
@@ -749,6 +938,12 @@ fn extract_template_args_schema(template: &[String]) -> serde_json::Value {
     } else {
         serde_json::Value::Object(fields)
     }
+}
+
+fn host_pattern_is_denied(requested_pat: &str, deny_hosts: &[String]) -> bool {
+    deny_hosts
+        .iter()
+        .any(|deny| basis_core::host_pattern_covers(deny, requested_pat).unwrap_or(false))
 }
 
 fn approval_str(policy: ApprovalPolicy) -> &'static str {

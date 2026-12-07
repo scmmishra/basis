@@ -91,12 +91,7 @@ async fn event_stream_resolves_approval_inline_and_does_not_double_count_audit_t
         "write_file".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Human,
-            command: None,
-            driver: None,
-            description: None,
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
 
@@ -238,7 +233,7 @@ fn static_system_prompt_contains_concrete_query_filter_example() {
         "static system prompt must include concrete query() filter example"
     );
     assert!(
-        STATIC_SYSTEM_PROMPT.contains("Sandbox: mode=rw|readonly shell_net=on|rules|off"),
+        STATIC_SYSTEM_PROMPT.contains("Sandbox: mode=rw|readonly shell_net=off|hosts[...]|all"),
         "static system prompt must document Viewport sandbox header"
     );
 }
@@ -352,7 +347,7 @@ done("discovered-npm-view")
     let vp = rt2.render_current_viewport().unwrap();
     assert!(
         vp.dynamic_state
-            .contains("Sandbox: mode=rw shell_net=off extra_actions=[npm_view(net)]"),
+            .contains("Sandbox: mode=rw shell_net=all extra_actions=[npm_view(net)]"),
         "expected extra_actions=[npm_view(net)] in header, got:\n{}",
         vp.dynamic_state
     );
@@ -608,12 +603,9 @@ async fn spawned_child_forwards_approval_requests_over_event_stream_and_formats_
         "shell".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Human,
-            command: None,
-            driver: None,
-            description: None,
+            ro_approval: Some(ApprovalPolicy::Human),
             timeout_secs: Some(10),
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
 
@@ -739,7 +731,7 @@ done("unreachable")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn viewport_header_reflects_shell_net_rules_vs_off_and_capabilities_discovery() {
+async fn viewport_header_reflects_effect_shell_network_hosts_and_readonly_isolation() {
     let dir = TempDir::new().unwrap();
     let workspace = dir.path().join("workspace");
     let store_dir = workspace.join(".basis");
@@ -748,17 +740,13 @@ async fn viewport_header_reflects_shell_net_rules_vs_off_and_capabilities_discov
     let cfg = BasisConfig::from_toml_str(
         r#"
 [actions.shell]
-approval = "human"
-network = false
+ro_approval = "auto"
+rw_approval = "human"
+rw_fork_approval = "auto"
+net_approval = "human"
 
-[[actions.shell.rules]]
-match = ["ls", "rg"]
-approval = "auto"
-
-[[actions.shell.rules]]
-match = ["npm view", "curl"]
-approval = "auto"
-network = true
+[network]
+auto_hosts = ["registry.npmjs.org", "crates.io"]
 "#,
     )
     .unwrap();
@@ -767,7 +755,7 @@ network = true
     let root_caps = basis_runtime::default_interactive_capabilities(&cfg);
     assert!(
         !root_caps.network_hosts.is_empty(),
-        "default_interactive_capabilities must grant network_hosts when shell rules opt into network"
+        "default_interactive_capabilities must grant network_hosts when shell network is enabled"
     );
     let root_tl = Timeline::root(
         "main",
@@ -798,8 +786,10 @@ network = true
 
     let vp_rw = rt.render_current_viewport().unwrap();
     assert!(
-        vp_rw.dynamic_state.contains("Sandbox: mode=rw shell_net=rules"),
-        "expected shell_net=rules on root timeline, got:\n{}",
+        vp_rw
+            .dynamic_state
+            .contains("Sandbox: mode=rw shell_net=hosts[registry.npmjs.org, crates.io]"),
+        "expected shell_net=hosts[registry.npmjs.org, crates.io] on root timeline, got:\n{}",
         vp_rw.dynamic_state
     );
 

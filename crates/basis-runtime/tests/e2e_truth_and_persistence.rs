@@ -245,12 +245,7 @@ async fn e2e_02_write_staleness_cascade_and_oracle_verification() {
         "edit_file".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Human,
-            command: None,
-            driver: None,
-            description: None,
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
     cfg.oracles.insert("check_answer".to_owned(), oracle_cfg);

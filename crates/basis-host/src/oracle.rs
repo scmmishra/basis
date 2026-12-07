@@ -7,7 +7,9 @@ use basis_vm::{OracleHandler, OracleOutcome, OracleRequest, VmError};
 
 use crate::config::BasisConfig;
 use crate::overlay::OverlayManager;
-use crate::process::{run_command_bounded, substitute_argv_template, ShellSandboxMode};
+use crate::process::{
+    run_command_bounded, substitute_argv_template, SandboxFsMode, SandboxNetMode, ShellSandboxMode,
+};
 use crate::HostError;
 
 /// Direct Rust result of executing a hash-pinned external oracle.
@@ -144,7 +146,8 @@ impl HostOracleRunner {
             oracle_cfg.timeout_secs,
             self.sandbox_mode,
             false,
-            false,
+            SandboxFsMode::WritableOverlay,
+            SandboxNetMode::Unrestricted,
         )?;
 
         let passed = out.exit_code == 0;

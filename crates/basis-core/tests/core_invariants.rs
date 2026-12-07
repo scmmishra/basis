@@ -823,3 +823,71 @@ fn glob_matches_supports_star_globstar_and_rejects_invalid_patterns() {
         })
     ));
 }
+
+#[test]
+fn network_host_matching_supports_exact_wildcards_ports_and_rejects_invalid() {
+    assert!(basis_core::validate_host_pattern("registry.npmjs.org").is_ok());
+    assert!(basis_core::validate_host_pattern("*.github.com").is_ok());
+    assert!(basis_core::validate_host_pattern("localhost:8080").is_ok());
+    assert!(basis_core::validate_host_pattern("*").is_ok());
+
+    // Exact host matches any valid port, case-insensitively.
+    assert!(basis_core::host_pattern_matches("registry.npmjs.org", "registry.npmjs.org", 443).unwrap());
+    assert!(basis_core::host_pattern_matches("registry.npmjs.org", "REGISTRY.NPMJS.ORG", 80).unwrap());
+    assert!(!basis_core::host_pattern_matches("registry.npmjs.org", "evil.registry.npmjs.org", 443).unwrap());
+
+    // Wildcard host matches subdomains, never apex or missing dot boundary.
+    assert!(basis_core::host_pattern_matches("*.github.com", "api.github.com", 443).unwrap());
+    assert!(basis_core::host_pattern_matches("*.github.com", "a.b.github.com", 443).unwrap());
+    assert!(!basis_core::host_pattern_matches("*.github.com", "github.com", 443).unwrap());
+    assert!(!basis_core::host_pattern_matches("*.github.com", "evilgithub.com", 443).unwrap());
+    assert!(!basis_core::host_pattern_matches("*.github.com", "raw.githubusercontent.com", 443).unwrap());
+
+    // Port-pinned pattern enforces exact port.
+    assert!(basis_core::host_pattern_matches("localhost:8080", "localhost", 8080).unwrap());
+    assert!(!basis_core::host_pattern_matches("localhost:8080", "localhost", 8081).unwrap());
+    assert!(!basis_core::host_pattern_matches("localhost:8080", "localhost", 0).unwrap());
+
+    // Pattern-to-pattern coverage (used for capability attenuation checks).
+    assert!(basis_core::host_pattern_covers("*.github.com", "api.github.com").unwrap());
+    assert!(!basis_core::host_pattern_covers("*.github.com", "github.com").unwrap());
+    assert!(basis_core::host_pattern_covers("*", "localhost:8080").unwrap());
+    assert!(!basis_core::host_pattern_covers("localhost:8080", "localhost").unwrap());
+
+    // CapabilitySet::allows_network_host and covers_network_host_pattern.
+    let caps = CapabilitySet {
+        network_hosts: set(&["registry.npmjs.org", "*.github.com", "localhost:8080"]),
+        ..CapabilitySet::empty()
+    };
+    assert!(caps.allows_network_host("registry.npmjs.org", 443));
+    assert!(caps.allows_network_host("api.github.com", 443));
+    assert!(caps.allows_network_host("localhost", 8080));
+    assert!(!caps.allows_network_host("localhost", 8081));
+    assert!(!caps.allows_network_host("evil.example.com", 443));
+    assert!(caps.covers_network_host_pattern("api.github.com"));
+    assert!(!caps.covers_network_host_pattern("evil.example.com"));
+
+    // Invalid patterns return Err(CoreError::InvalidCapabilityPattern).
+    for bad in ["http://foo", "a/b", "user@host", "", "foo:0", "foo:notaport", "*github.com"] {
+        assert!(
+            matches!(
+                basis_core::validate_host_pattern(bad),
+                Err(CoreError::InvalidCapabilityPattern {
+                    kind: CapabilityKind::NetworkHost,
+                    ..
+                })
+            ),
+            "expected InvalidCapabilityPattern for '{bad}'"
+        );
+        assert!(
+            matches!(
+                basis_core::host_pattern_matches(bad, "foo", 80),
+                Err(CoreError::InvalidCapabilityPattern {
+                    kind: CapabilityKind::NetworkHost,
+                    ..
+                })
+            ),
+            "expected InvalidCapabilityPattern from host_pattern_matches for '{bad}'"
+        );
+    }
+}

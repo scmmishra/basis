@@ -16,7 +16,10 @@ mod hash;
 mod timeline;
 
 pub use budget::{Budget, BudgetLimits, BudgetReservation, BudgetSpend};
-pub use capability::{glob_matches, is_mutating_git_verb, validate_glob, CapabilitySet};
+pub use capability::{
+    glob_matches, host_pattern_covers, host_pattern_matches, is_mutating_git_verb, validate_glob,
+    validate_host_pattern, CapabilitySet,
+};
 pub use cell::{Cell, Provenance, Receipt};
 pub use error::{BudgetResource, CapabilityKind, CoreError};
 pub use hash::{BlobHash, CellId, Hash};

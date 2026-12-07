@@ -387,7 +387,27 @@ fn format_approval_args(args: &serde_json::Value) -> String {
         .or_else(|| args.get("cmd"))
         .and_then(serde_json::Value::as_str)
     {
-        return format!("$ {cmd}");
+        let mut meta = Vec::new();
+        if let Some(mode) = args.get("mode").and_then(serde_json::Value::as_str) {
+            meta.push(format!("mode: {mode}"));
+        }
+        if args.get("net").and_then(serde_json::Value::as_bool) == Some(true) {
+            meta.push("net: true".to_owned());
+        }
+        if let Some(hosts) = args.get("hosts").and_then(serde_json::Value::as_array) {
+            let list: Vec<String> = hosts
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|h| format!("\"{h}\""))
+                .collect();
+            if !list.is_empty() {
+                meta.push(format!("hosts: [{}]", list.join(", ")));
+            }
+        }
+        if meta.is_empty() {
+            return format!("$ {cmd}");
+        }
+        return format!("$ {cmd}\n{}", meta.join("  ·  "));
     }
     serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string())
 }

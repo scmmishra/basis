@@ -185,24 +185,14 @@ async fn tdd_multi_gate_approval_and_pcall_sticky_approval() {
         "write_file".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Human,
-            command: None,
-            driver: None,
-            description: None,
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
     config.actions.insert(
         "edit_file".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Human,
-            command: None,
-            driver: None,
-            description: None,
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
 
@@ -658,12 +648,9 @@ for line in sys.stdin:
         "envcheck.env".to_owned(),
         ActionConfig {
             approval: ApprovalPolicy::Auto,
-            command: None,
             driver: Some("mcp://envcheck/env".to_owned()),
             description: Some("Check MCP env isolation".to_owned()),
-            timeout_secs: None,
-            network: false,
-            rules: Vec::new(),
+            ..ActionConfig::default()
         },
     );
 

@@ -178,6 +178,33 @@ impl CapabilitySet {
         })
     }
 
+    /// Returns `true` if concrete `(host, port)` is permitted by `self.network_hosts`.
+    #[must_use]
+    pub fn allows_network_host(&self, host: &str, port: u16) -> bool {
+        let Ok(concrete) = parse_concrete_host(host, port) else {
+            return false;
+        };
+        self.network_hosts.iter().any(|pattern| {
+            parse_host_pattern(pattern)
+                .map(|parsed| host_covers(&parsed, &concrete))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Returns `true` if `requested_pattern` (exact host, wildcard, or `host:port`) is
+    /// strictly covered by `self.network_hosts` without widening privileges.
+    #[must_use]
+    pub fn covers_network_host_pattern(&self, requested_pattern: &str) -> bool {
+        let Ok(req) = parse_host_pattern(requested_pattern) else {
+            return false;
+        };
+        self.network_hosts.iter().any(|pattern| {
+            parse_host_pattern(pattern)
+                .map(|parsed| host_covers(&parsed, &req))
+                .unwrap_or(false)
+        })
+    }
+
     /// Strips mutating `git` action verbs (such as `git_commit`, `git_reset`,
     /// `git_checkout`, `git_push`, `git_rebase`, `git_merge`, `git_clean`) from this
     /// capability set to prevent `.git` split-brain across attenuated subagents.
@@ -212,6 +239,32 @@ pub fn glob_matches(pattern: &str, path: &str) -> Result<bool, CoreError> {
         return Ok(false);
     };
     Ok(glob_matches_concrete_path(&glob, &concrete))
+}
+
+/// Validates a network host pattern (`"registry.npmjs.org"`, `"*.github.com"`, `"localhost:8080"`, `"*"`).
+pub fn validate_host_pattern(pattern: &str) -> Result<(), CoreError> {
+    let _ = parse_host_pattern(pattern)?;
+    Ok(())
+}
+
+/// Evaluates whether a concrete `(host, port)` matches `pattern`.
+///
+/// Validates `pattern` via [`validate_host_pattern`] (returning
+/// `Err(CoreError::InvalidCapabilityPattern)` for malformed patterns).
+/// Malformed concrete hosts or port `0` return `Ok(false)`.
+pub fn host_pattern_matches(pattern: &str, host: &str, port: u16) -> Result<bool, CoreError> {
+    let parsed_pattern = parse_host_pattern(pattern)?;
+    let Ok(concrete) = parse_concrete_host(host, port) else {
+        return Ok(false);
+    };
+    Ok(host_covers(&parsed_pattern, &concrete))
+}
+
+/// Evaluates whether `parent_pattern` strictly covers `child_pattern` (sound language inclusion).
+pub fn host_pattern_covers(parent_pattern: &str, child_pattern: &str) -> Result<bool, CoreError> {
+    let parent = parse_host_pattern(parent_pattern)?;
+    let child = parse_host_pattern(child_pattern)?;
+    Ok(host_covers(&parent, &child))
 }
 
 /// Returns `true` if `verb` names a mutating git action or wildcard that covers one.
@@ -658,6 +711,51 @@ fn parse_host_pattern(raw: &str) -> Result<ParsedHost, CoreError> {
     Ok(ParsedHost {
         host: normalized,
         port,
+    })
+}
+
+fn parse_concrete_host(raw_host: &str, port: u16) -> Result<ParsedHost, CoreError> {
+    if port == 0 {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: "concrete port must be > 0".to_owned(),
+        });
+    }
+    let unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if unbracketed.is_empty()
+        || unbracketed.chars().any(char::is_whitespace)
+        || unbracketed.contains('*')
+        || unbracketed.contains('/')
+        || unbracketed.contains('@')
+        || unbracketed.contains("://")
+        || unbracketed.starts_with('.')
+        || unbracketed.ends_with('.')
+        || unbracketed.contains("..")
+    {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("invalid concrete host '{raw_host}'"),
+        });
+    }
+    let colon_count = unbracketed.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("concrete host '{raw_host}' must not include ':port'"),
+        });
+    }
+    if colon_count > 1 && !unbracketed.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+        return Err(CoreError::InvalidCapabilityPattern {
+            kind: CapabilityKind::NetworkHost,
+            detail: format!("invalid IPv6 concrete host '{raw_host}'"),
+        });
+    }
+    Ok(ParsedHost {
+        host: unbracketed.to_ascii_lowercase(),
+        port: Some(port),
     })
 }
 

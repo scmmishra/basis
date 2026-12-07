@@ -31,30 +31,27 @@ approval = "human"
 approval = "human"
 
 [actions.shell]
-approval = "human"
 timeout_secs = 30
-network = false
+ro_approval = "auto"        # mode = "ro" (OS-enforced read-only workspace, offline)
+rw_approval = "human"       # mode = "rw" on main
+rw_fork_approval = "auto"   # mode = "rw" inside an isolated CoW fork
+net_approval = "human"      # net = true for hosts outside [network].auto_hosts
 
-# Routine read-only workspace inspection — auto-approved, offline
-[[actions.shell.rules]]
-match = [
-  "ls", "rg", "grep", "find", "cat", "head", "tail", "wc", "pwd", "which",
-  "echo", "printf", "true", "false", "sort", "uniq", "cut", "tr",
-  "git status", "git diff", "git log", "git branch", "git show",
+[network]
+# Hosts permitted automatically when `act("shell", { ..., net = true })` runs
+# (enforced by the Rust host HTTP/CONNECT proxy + OS sandbox).
+auto_hosts = [
+  "registry.npmjs.org",
+  "raw.githubusercontent.com",
+  "api.github.com",
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
 ]
-approval = "auto"
-
-# Opt-in read-only network lookups (uncomment to enable):
-# [[actions.shell.rules]]
-# match = ["npm view", "pnpm view", "pnpm outdated", "pnpm list", "curl", "ping"]
-# approval = "auto"
-# network = true
-
-# Opt-in mutating network commands (human [y/N] approval, network enabled once approved):
-# [[actions.shell.rules]]
-# match = ["npm install", "pnpm install", "pnpm update", "pnpm dlx", "npx", "git push", "git fetch", "git pull"]
-# approval = "human"
-# network = true
+# Optional hard deny list (always returns 403 even if approved or wildcarded).
+deny_hosts = []
+# Block private/loopback/link-local IPs by default (SSRF protection).
+allow_loopback = false
 
 # Example hash-pinned oracle:
 # [oracles.cargo_test]
