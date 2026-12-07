@@ -262,6 +262,7 @@ pub fn render_viewport_with_cell_threshold(
         dynamic,
         &resolved,
         is_overflow,
+        viewport_token_budget,
         max_pinned_cell_tokens,
     )?;
 
@@ -468,6 +469,7 @@ fn format_dynamic_state(
     dynamic: &DynamicTurnInput<'_>,
     pinned_lenses: &[ResolvedLens],
     is_overflow: bool,
+    viewport_token_budget: usize,
     max_pinned_cell_tokens: usize,
 ) -> Result<String, RuntimeError> {
     let mut out = String::from("## Dynamic Turn State\n");
@@ -593,31 +595,52 @@ fn format_dynamic_state(
         }
     }
 
-    let already_rendered: BTreeSet<CellId> = if is_overflow {
-        BTreeSet::new()
-    } else {
-        pinned_lenses.iter().map(|entry| entry.cell.id()).collect()
-    };
+    // Always exclude pinned/ephemeral cells from `Recent Observed / Stale Cells` — when not
+    // overflowing they are already rendered above, and when overflowing they are intentionally
+    // withheld behind the Overflow Manifest (leaking them here would defeat the budget cap).
+    let pinned_ids: BTreeSet<CellId> = pinned_lenses.iter().map(|entry| entry.cell.id()).collect();
     let unrendered_recent: Vec<&Cell> = dynamic
         .recent_observed_or_stale
         .iter()
-        .filter(|cid| !already_rendered.contains(cid))
+        .filter(|cid| !pinned_ids.contains(cid))
         .filter_map(|&cid| store.peek(cid))
         .filter(|cell| matches!(cell.provenance(), Provenance::Observed | Provenance::Stale))
         .collect();
     if !unrendered_recent.is_empty() {
         out.push_str("\n### Recent Observed / Stale Cells\n");
+        let per_cell_cap = if max_pinned_cell_tokens > 0 {
+            max_pinned_cell_tokens.min(viewport_token_budget)
+        } else {
+            viewport_token_budget
+        };
+        let mut recent_tokens_used = 0usize;
         for cell in unrendered_recent {
             let bytes = store.read_blob(cell.payload_ref())?;
-            let text = String::from_utf8_lossy(&bytes);
-            let _ = writeln!(
-                out,
-                "[{} | {} | key={}]\n{}",
-                cell.id(),
-                cell.provenance(),
-                cell.key().unwrap_or("<anonymous>"),
-                text
-            );
+            let cell_tokens = estimate_tokens(bytes.len());
+            if cell_tokens > per_cell_cap
+                || recent_tokens_used.saturating_add(cell_tokens) > viewport_token_budget
+            {
+                let _ = writeln!(
+                    out,
+                    "[{} | {} | key={} | ~{} tokens — omitted from recent delta (exceeds viewport budget); inspect slices in Luau via get(\"{}\") or peek()]",
+                    cell.id(),
+                    cell.provenance(),
+                    cell.key().unwrap_or("<anonymous>"),
+                    cell_tokens,
+                    cell.id(),
+                );
+            } else {
+                recent_tokens_used = recent_tokens_used.saturating_add(cell_tokens);
+                let text = String::from_utf8_lossy(&bytes);
+                let _ = writeln!(
+                    out,
+                    "[{} | {} | key={}]\n{}",
+                    cell.id(),
+                    cell.provenance(),
+                    cell.key().unwrap_or("<anonymous>"),
+                    text
+                );
+            }
         }
     }
 

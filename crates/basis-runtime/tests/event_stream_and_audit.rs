@@ -1192,3 +1192,103 @@ done(json.decode(c.value).content)
         );
     }
 }
+
+#[tokio::test]
+async fn huge_observed_cells_never_leak_into_dynamic_state_on_overflow_or_unpinned_recent() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let huge_marker = "HUGE_PAYLOAD_SENTINEL_999";
+    let huge_body = format!("{huge_marker}\n{}", "x".repeat(120_000));
+    fs::write(workspace.join("huge.txt"), &huge_body).unwrap();
+    fs::write(
+        workspace.join("huge2.txt"),
+        format!("{huge_marker}_TWO\n{}", "y".repeat(120_000)),
+    )
+    .unwrap();
+
+    let mut cfg = BasisConfig::default();
+    cfg.llm.viewport_token_budget = 1000;
+    cfg.llm.max_pinned_cell_tokens = 500;
+
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 40,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+
+    // Case 1: Huge cell pinned -> triggers Overflow Manifest and must NOT leak into Section 3!
+    let turn1_pinned = r#"```lua
+local c = act("read_file", { path = "huge.txt" })
+query({ pin = { c.id }, ephemeral = true })
+```"#;
+    // Case 2: New huge cell read WITHOUT pinning -> must be omitted with a metadata stub in Recent Observed!
+    let turn2_unpinned = r#"```lua
+local c = act("read_file", { path = "huge2.txt" })
+```"#;
+
+    let llm = Arc::new(MockLlm::new(vec![
+        (turn1_pinned, usage),
+        (turn2_unpinned, usage),
+    ]));
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            projections_dir: None,
+            basis_config: cfg,
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        llm,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        rt.step_turn().await.unwrap(),
+        StepOutcome::Continue { .. }
+    ));
+    let vp1 = rt.render_current_viewport().unwrap();
+    assert!(vp1.is_overflow, "huge pinned cell must trigger overflow");
+    assert!(vp1.pinned_lenses.contains("OVERFLOW MANIFEST"));
+    assert!(
+        !vp1.pinned_lenses.contains(huge_marker),
+        "overflowing pinned cell must not leak into Section 2"
+    );
+    assert!(
+        !vp1.dynamic_state.contains(huge_marker),
+        "overflowing pinned cell must NOT leak into Section 3 (Recent Observed / Stale Cells)"
+    );
+    assert!(
+        vp1.dynamic_state.len() < 4096,
+        "overflow viewport dynamic_state must stay compact, got {} bytes",
+        vp1.dynamic_state.len()
+    );
+
+    // Turn 2: ephemeral pin expires, unpinned huge observation runs -> must be omitted cleanly in Section 3.
+    assert!(matches!(
+        rt.step_turn().await.unwrap(),
+        StepOutcome::Continue { .. }
+    ));
+    let vp2 = rt.render_current_viewport().unwrap();
+    assert!(!vp2.is_overflow);
+    assert!(
+        !vp2.dynamic_state.contains(huge_marker),
+        "unpinned huge recent cell must NOT dump raw body into Section 3"
+    );
+    assert!(
+        vp2.dynamic_state.contains("omitted from recent delta"),
+        "expected explicit omission stub in dynamic_state, got:\n{}",
+        vp2.dynamic_state
+    );
+    assert!(
+        vp2.dynamic_state.len() < 4096,
+        "unpinned huge cell viewport must stay compact, got {} bytes",
+        vp2.dynamic_state.len()
+    );
+}
