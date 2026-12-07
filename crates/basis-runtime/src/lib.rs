@@ -26,5 +26,6 @@ pub use runtime::{
 };
 pub use viewport::{
     estimate_tokens, render_viewport, render_viewport_with_cell_threshold, DynamicTurnInput,
-    RenderedViewport, ViewportState, DEFAULT_MAX_PINNED_CELL_TOKENS, STATIC_SYSTEM_PROMPT,
+    RenderedViewport, ShellNetworkState, ViewportState, DEFAULT_MAX_PINNED_CELL_TOKENS,
+    STATIC_SYSTEM_PROMPT,
 };

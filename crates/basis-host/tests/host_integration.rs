@@ -799,3 +799,163 @@ approval = "auto"
         scratch_path.display()
     );
 }
+
+#[test]
+fn shell_rules_host_enforcement_and_loopback_network() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let overlays_tmp = TempDir::new().unwrap();
+    let main_ws = TempDir::new().unwrap();
+    fs::write(main_ws.path().join("hello.txt"), "hi\n").unwrap();
+
+    // Local loopback server accepting up to 2 connections.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+            }
+        }
+    });
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+approval = "human"
+timeout_secs = 15
+network = false
+
+[[actions.shell.rules]]
+match = ["ls"]
+approval = "auto"
+
+[[actions.shell.rules]]
+match = ["python3 -c"]
+approval = "auto"
+network = true
+"#,
+    )
+    .unwrap();
+
+    let overlays = Arc::new(Mutex::new(
+        OverlayManager::new(overlays_tmp.path(), main_ws.path()).unwrap(),
+    ));
+    let active = Arc::new(Mutex::new("main".to_owned()));
+    let mut driver = HostActionDriver::new(
+        cfg,
+        overlays,
+        active,
+        ShellSandboxMode::AllowUnsandboxedFallback,
+    );
+
+    let net_caps = CapabilitySet {
+        fs_globs: set(&["**"]),
+        act_verbs: set(&["shell"]),
+        oracles: set(&[]),
+        network_hosts: set(&["*"]),
+        max_fork_depth: 2,
+    };
+    let offline_caps = CapabilitySet {
+        network_hosts: set(&[]),
+        ..net_caps.clone()
+    };
+
+    // 1. `ls` auto-runs without ApprovalRequired.
+    let ls_out = driver
+        .execute_host(
+            &ActionRequest {
+                action: "shell".to_owned(),
+                args: json!({ "cmd": "ls" }),
+            },
+            &net_caps,
+        )
+        .unwrap();
+    let ls_json: serde_json::Value = serde_json::from_slice(&ls_out.payload).unwrap();
+    assert_eq!(ls_json["exit_code"], 0);
+    assert!(ls_json["stdout"].as_str().unwrap().contains("hello.txt"));
+
+    // 2. Unmatched `python3 script.py` triggers ApprovalRequired.
+    let unmatched = driver.execute_host(
+        &ActionRequest {
+            action: "shell".to_owned(),
+            args: json!({ "cmd": "python3 script.py" }),
+        },
+        &net_caps,
+    );
+    assert!(matches!(unmatched, Err(HostError::ApprovalRequired { .. })));
+
+    // 3. `python3 -c` matches `network = true` rule -> loopback TCP succeeds with network_hosts = ["*"].
+    let probe_cmd = format!(
+        "python3 -c \"import socket; s=socket.create_connection(('127.0.0.1',{port}),timeout=2); print(s.recv(64).decode())\""
+    );
+    let net_out = driver
+        .execute_host(
+            &ActionRequest {
+                action: "shell".to_owned(),
+                args: json!({ "cmd": probe_cmd }),
+            },
+            &net_caps,
+        )
+        .unwrap();
+    let net_json: serde_json::Value = serde_json::from_slice(&net_out.payload).unwrap();
+    assert_eq!(net_json["exit_code"], 0, "stderr={}", net_json["stderr"]);
+    assert!(net_json["stdout"].as_str().unwrap().contains("pong"));
+
+    // 4. Same command with empty network_hosts (attenuated child) OR chained with offline `ls` stays offline on Seatbelt.
+    #[cfg(target_os = "macos")]
+    {
+        let child_out = driver
+            .execute_host(
+                &ActionRequest {
+                    action: "shell".to_owned(),
+                    args: json!({ "cmd": probe_cmd }),
+                },
+                &offline_caps,
+            )
+            .unwrap();
+        let child_json: serde_json::Value = serde_json::from_slice(&child_out.payload).unwrap();
+        assert_ne!(
+            child_json["exit_code"], 0,
+            "attenuated child without network_hosts must stay blocked by Seatbelt"
+        );
+
+        let chained_out = driver
+            .execute_host(
+                &ActionRequest {
+                    action: "shell".to_owned(),
+                    args: json!({ "cmd": format!("ls && {probe_cmd}") }),
+                },
+                &net_caps,
+            )
+            .unwrap();
+        let chained_json: serde_json::Value = serde_json::from_slice(&chained_out.payload).unwrap();
+        assert_ne!(
+            chained_json["exit_code"], 0,
+            "chaining with offline command must keep network disabled"
+        );
+    }
+
+    // 5. list_capabilities("shell") reports rule-based network when network_hosts non-empty, offline otherwise.
+    use basis_vm::ActionHandler;
+    let schemas_net = driver.list_capabilities("shell", &net_caps);
+    assert_eq!(schemas_net.len(), 1);
+    assert!(
+        schemas_net[0].description.contains("rule-based network"),
+        "expected rule-based network description, got: {}",
+        schemas_net[0].description
+    );
+    let schemas_off = driver.list_capabilities("shell", &offline_caps);
+    assert_eq!(schemas_off.len(), 1);
+    assert!(
+        schemas_off[0].description.contains("(offline)"),
+        "expected offline description, got: {}",
+        schemas_off[0].description
+    );
+
+    // Connect once more to let listener thread exit cleanly.
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = server.join();
+}

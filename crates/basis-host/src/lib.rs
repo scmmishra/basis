@@ -14,10 +14,12 @@ mod mcp;
 mod oracle;
 mod overlay;
 mod process;
+mod shell_rules;
 
 pub use actions::{apply_file_mutations, FileMutation, HostActionDriver};
 pub use config::{
     ActionConfig, ApprovalPolicy, BasisConfig, LlmConfig, McpServerConfig, OracleConfig,
+    ShellRuleConfig,
 };
 pub use error::HostError;
 pub use mcp::{McpClient, McpManager, McpToolInfo};
@@ -26,3 +28,4 @@ pub use overlay::{
     CloneStrategy, FileFingerprint, OverlayManager, OverlaySnapshot, PatchMergeReport, ResolvedPath,
 };
 pub use process::ShellSandboxMode;
+pub use shell_rules::{evaluate_shell_policy, ShellPolicyDecision};

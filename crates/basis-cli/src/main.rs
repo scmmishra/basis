@@ -33,7 +33,27 @@ approval = "human"
 [actions.shell]
 approval = "human"
 timeout_secs = 30
-# network = false  # set true to allow outbound network inside sandboxed shell
+network = false
+
+# Routine read-only workspace inspection — auto-approved, offline
+[[actions.shell.rules]]
+match = [
+  "ls", "rg", "grep", "find", "cat", "head", "tail", "wc", "pwd", "which",
+  "git status", "git diff", "git log", "git branch", "git show",
+]
+approval = "auto"
+
+# Opt-in read-only network lookups (uncomment to enable):
+# [[actions.shell.rules]]
+# match = ["npm view", "pnpm view", "pnpm outdated", "pnpm list", "curl", "ping"]
+# approval = "auto"
+# network = true
+
+# Opt-in mutating network commands (human [y/N] approval, network enabled once approved):
+# [[actions.shell.rules]]
+# match = ["npm install", "pnpm install", "pnpm update", "pnpm dlx", "npx", "git push", "git fetch", "git pull"]
+# approval = "human"
+# network = true
 
 # Example hash-pinned oracle:
 # [oracles.cargo_test]

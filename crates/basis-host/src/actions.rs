@@ -15,6 +15,7 @@ use crate::config::{ApprovalPolicy, BasisConfig};
 use crate::mcp::McpManager;
 use crate::overlay::OverlayManager;
 use crate::process::{run_command_bounded, substitute_argv_template, ShellSandboxMode};
+use crate::shell_rules::evaluate_shell_policy;
 use crate::HostError;
 
 const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
@@ -121,8 +122,22 @@ impl HostActionDriver {
             });
         }
 
-        // 2. basis.toml approval policy gate.
-        match self.config.approval_for(&request.action) {
+        // 2. basis.toml approval policy gate (command-level routing for `shell`).
+        let shell_decision = if request.action == "shell" {
+            let cmd_opt = request
+                .args
+                .get("command")
+                .or_else(|| request.args.get("cmd"))
+                .and_then(serde_json::Value::as_str);
+            cmd_opt.map(|cmd| evaluate_shell_policy(&self.config, cmd))
+        } else {
+            None
+        };
+        let effective_approval = shell_decision
+            .map(|d| d.approval)
+            .unwrap_or_else(|| self.config.approval_for(&request.action));
+
+        match effective_approval {
             ApprovalPolicy::Auto => {}
             ApprovalPolicy::Human => {
                 let matched_idx = self.pre_approved_calls.iter().position(|(act, expected)| {
@@ -153,7 +168,12 @@ impl HostActionDriver {
             "read_file" => self.exec_read_file(&request.args, capabilities),
             "write_file" => self.exec_write_file(&request.args, capabilities),
             "edit_file" => self.exec_edit_file(&request.args, capabilities),
-            "shell" => self.exec_shell(&request.args, capabilities),
+            "shell" => {
+                let rule_network = shell_decision
+                    .map(|d| d.network)
+                    .unwrap_or_else(|| self.config.allows_network("shell"));
+                self.exec_shell(&request.args, capabilities, rule_network)
+            }
             other => self.exec_scoped_action(other, &request.args, capabilities),
         }
     }
@@ -385,6 +405,7 @@ impl HostActionDriver {
         &self,
         args: &serde_json::Value,
         capabilities: &CapabilitySet,
+        rule_allows_network: bool,
     ) -> Result<ActionOutput, HostError> {
         let command_str = match args.get("command").or_else(|| args.get("cmd")) {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.as_str(),
@@ -430,8 +451,7 @@ impl HostActionDriver {
             overlays.overlay_dir(&timeline)?.to_path_buf()
         };
 
-        let allow_network =
-            self.config.allows_network("shell") && !capabilities.network_hosts.is_empty();
+        let allow_network = rule_allows_network && !capabilities.network_hosts.is_empty();
         let shell_args = vec!["-c".to_owned(), command_str.to_owned()];
         let out = run_command_bounded(
             "/bin/sh",
@@ -552,29 +572,38 @@ impl ActionHandler for HostActionDriver {
         let mut results = Vec::new();
         let mut seen = BTreeSet::new();
 
-        let builtins: [(&str, &str, serde_json::Value); 4] = [
+        let has_net_cap = !capabilities.network_hosts.is_empty();
+        let shell_desc = if self.config.allows_network("shell") && has_net_cap {
+            "Execute a bounded OS-sandboxed shell command inside the active overlay (network enabled)".to_owned()
+        } else if self.config.has_shell_network_rules() && has_net_cap {
+            let samples = self.config.shell_network_rule_samples(6);
+            format!(
+                "Execute a bounded OS-sandboxed shell command inside the active overlay (rule-based network: {})",
+                samples.join(", ")
+            )
+        } else {
+            "Execute a bounded OS-sandboxed shell command inside the active overlay (offline)".to_owned()
+        };
+
+        let builtins: [(&str, String, serde_json::Value); 4] = [
             (
                 "read_file",
-                "Read file contents from the active workspace overlay",
+                "Read file contents from the active workspace overlay".to_owned(),
                 json!({ "path": "string", "offset?": "integer", "limit?": "integer" }),
             ),
             (
                 "write_file",
-                "Atomically write file contents inside the active workspace overlay",
+                "Atomically write file contents inside the active workspace overlay".to_owned(),
                 json!({ "path": "string", "content": "string" }),
             ),
             (
                 "edit_file",
-                "Exact string replacement inside a workspace file",
+                "Exact string replacement inside a workspace file".to_owned(),
                 json!({ "path": "string", "old_str": "string", "new_str": "string", "replace_all?": "boolean" }),
             ),
             (
                 "shell",
-                if self.config.allows_network("shell") && !capabilities.network_hosts.is_empty() {
-                    "Execute a bounded OS-sandboxed shell command inside the active overlay (network enabled)"
-                } else {
-                    "Execute a bounded OS-sandboxed shell command inside the active overlay (offline)"
-                },
+                shell_desc,
                 json!({ "command": "string", "timeout_secs?": "integer" }),
             ),
         ];
@@ -585,7 +614,7 @@ impl ActionHandler for HostActionDriver {
                 seen.insert(name.to_owned());
                 results.push(CapabilitySchema {
                     name: name.to_owned(),
-                    description: desc.to_owned(),
+                    description: desc,
                     args_schema: schema,
                     approval: approval.to_owned(),
                 });

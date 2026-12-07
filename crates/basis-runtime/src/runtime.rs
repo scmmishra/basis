@@ -30,7 +30,7 @@ use crate::projection::{
 };
 use crate::viewport::{
     estimate_tokens, render_viewport_with_cell_threshold, DynamicTurnInput, RenderedViewport,
-    ViewportState,
+    ShellNetworkState, ViewportState,
 };
 use crate::RuntimeError;
 
@@ -597,7 +597,13 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let active_name = self.store.active_timeline().name().to_owned();
         let caps = self.store.active_timeline().capabilities();
         let has_net_cap = !caps.network_hosts.is_empty();
-        let shell_network_enabled = self.config.allows_network("shell") && has_net_cap;
+        let shell_network = if self.config.allows_network("shell") && has_net_cap {
+            ShellNetworkState::On
+        } else if self.config.has_shell_network_rules() && has_net_cap {
+            ShellNetworkState::Rules
+        } else {
+            ShellNetworkState::Off
+        };
         let extra_actions: Vec<String> = self
             .config
             .actions
@@ -664,7 +670,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             recent_observed_or_stale: &self.recent_observed_or_stale,
             latest_asserted: &self.latest_asserted,
             last_turn_error: self.last_turn_error.as_deref(),
-            shell_network_enabled,
+            shell_network,
             extra_actions: &extra_actions,
             projected_slice: &projected_slice,
         };

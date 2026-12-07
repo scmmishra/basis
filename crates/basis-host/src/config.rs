@@ -91,6 +91,21 @@ pub struct McpServerConfig {
     pub timeout_secs: u64,
 }
 
+/// Per-command approval and network override rule under `[[actions.shell.rules]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellRuleConfig {
+    /// Command prefix patterns matched against parsed tokens (e.g. `"ls"`, `"git status"`, `"npm view"`).
+    #[serde(rename = "match")]
+    pub patterns: Vec<String>,
+    /// Approval policy when matched (`auto`, `human`, or `deny`). Defaults to `human`.
+    #[serde(default = "default_action_approval")]
+    pub approval: ApprovalPolicy,
+    /// Opt-in outbound network access for matching commands (defaults to `false`).
+    /// Still requires non-empty `CapabilitySet.network_hosts` on the active timeline.
+    #[serde(default)]
+    pub network: bool,
+}
+
 /// Configuration for a scoped, MCP-backed, or overridden action under `[actions.<name>]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionConfig {
@@ -113,6 +128,9 @@ pub struct ActionConfig {
     /// Also requires non-empty `network_hosts` on the active timeline's `CapabilitySet`.
     #[serde(default)]
     pub network: bool,
+    /// Per-command routing rules (valid only under `[actions.shell]`).
+    #[serde(default)]
+    pub rules: Vec<ShellRuleConfig>,
 }
 
 impl ActionConfig {
@@ -274,6 +292,27 @@ impl BasisConfig {
                     )));
                 }
             }
+            if !action.rules.is_empty() {
+                if name != "shell" {
+                    return Err(HostError::ConfigInvalid(format!(
+                        "action '{name}' may not declare 'rules' (only [actions.shell] supports rules)"
+                    )));
+                }
+                for (idx, rule) in action.rules.iter().enumerate() {
+                    if rule.patterns.is_empty() {
+                        return Err(HostError::ConfigInvalid(format!(
+                            "actions.shell.rules[{idx}] must have a non-empty 'match' array"
+                        )));
+                    }
+                    for pat in &rule.patterns {
+                        if pat.split_whitespace().next().is_none() {
+                            return Err(HostError::ConfigInvalid(format!(
+                                "actions.shell.rules[{idx}] contains an empty or whitespace-only match pattern"
+                            )));
+                        }
+                    }
+                }
+            }
         }
 
         for (name, oracle) in &self.oracles {
@@ -320,10 +359,48 @@ impl BasisConfig {
         self.actions.get(action).is_some_and(|c| c.network)
     }
 
-    /// Returns `true` if any configured action in `basis.toml` sets `network = true`.
+    /// Returns `true` if any configured action in `basis.toml` sets `network = true`
+    /// or any `[[actions.shell.rules]]` rule enables `network = true`.
     #[must_use]
     pub fn has_any_network_action(&self) -> bool {
-        self.actions.values().any(|c| c.network)
+        self.actions.values().any(|c| c.network) || self.has_shell_network_rules()
+    }
+
+    /// Returns `true` if any `[[actions.shell.rules]]` rule sets `network = true`.
+    #[must_use]
+    pub fn has_shell_network_rules(&self) -> bool {
+        self.shell_rules().iter().any(|r| r.network)
+    }
+
+    /// Returns the configured `[[actions.shell.rules]]` slice (empty if none configured).
+    #[must_use]
+    pub fn shell_rules(&self) -> &[ShellRuleConfig] {
+        self.actions
+            .get("shell")
+            .map(|c| c.rules.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns up to `max_samples` representative command patterns from `[[actions.shell.rules]]`
+    /// rules that enable `network = true` (used in capability discovery descriptions).
+    #[must_use]
+    pub fn shell_network_rule_samples(&self, max_samples: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for rule in self.shell_rules() {
+            if !rule.network {
+                continue;
+            }
+            for pat in &rule.patterns {
+                let trimmed = pat.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                    out.push(trimmed.to_owned());
+                    if out.len() >= max_samples {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

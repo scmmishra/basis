@@ -456,6 +456,7 @@ async fn anti_blind_parse_guardrail_auto_pins_unpinned_observations_once() {
             description: None,
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
 

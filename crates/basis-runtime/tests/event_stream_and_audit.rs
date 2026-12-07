@@ -96,6 +96,7 @@ async fn event_stream_resolves_approval_inline_and_does_not_double_count_audit_t
             description: None,
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
 
@@ -237,7 +238,7 @@ fn static_system_prompt_contains_concrete_query_filter_example() {
         "static system prompt must include concrete query() filter example"
     );
     assert!(
-        STATIC_SYSTEM_PROMPT.contains("Sandbox: mode=rw|readonly shell_net=on|off"),
+        STATIC_SYSTEM_PROMPT.contains("Sandbox: mode=rw|readonly shell_net=on|rules|off"),
         "static system prompt must document Viewport sandbox header"
     );
 }
@@ -612,6 +613,7 @@ async fn spawned_child_forwards_approval_requests_over_event_stream_and_formats_
             description: None,
             timeout_secs: Some(10),
             network: false,
+            rules: Vec::new(),
         },
     );
 
@@ -734,4 +736,82 @@ done("unreachable")
             other => panic!("expected Done with concise child approval error, got {other:?}"),
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewport_header_reflects_shell_net_rules_vs_off_and_capabilities_discovery() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+approval = "human"
+network = false
+
+[[actions.shell.rules]]
+match = ["ls", "rg"]
+approval = "auto"
+
+[[actions.shell.rules]]
+match = ["npm view", "curl"]
+approval = "auto"
+network = true
+"#,
+    )
+    .unwrap();
+
+    let llm = Arc::new(MockLlm::new(vec![]));
+    let root_caps = basis_runtime::default_interactive_capabilities(&cfg);
+    assert!(
+        !root_caps.network_hosts.is_empty(),
+        "default_interactive_capabilities must grant network_hosts when shell rules opt into network"
+    );
+    let root_tl = Timeline::root(
+        "main",
+        root_caps,
+        Budget::new(BudgetLimits {
+            max_tokens: 100_000,
+            max_usd_cents: 500,
+            max_wall_secs: 600,
+            max_turns: 10,
+        }),
+    )
+    .unwrap();
+
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            projections_dir: None,
+            basis_config: cfg,
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_tl,
+        llm,
+    )
+    .unwrap();
+
+    let vp_rw = rt.render_current_viewport().unwrap();
+    assert!(
+        vp_rw.dynamic_state.contains("Sandbox: mode=rw shell_net=rules"),
+        "expected shell_net=rules on root timeline, got:\n{}",
+        vp_rw.dynamic_state
+    );
+
+    // Readonly / attenuated session without network_hosts must render shell_net=off.
+    rt.enter_attenuated_session("ro", &basis_runtime::readonly_capabilities())
+        .unwrap();
+    let vp_ro = rt.render_current_viewport().unwrap();
+    assert!(
+        vp_ro
+            .dynamic_state
+            .contains("Sandbox: mode=readonly shell_net=off"),
+        "expected shell_net=off on readonly session, got:\n{}",
+        vp_ro.dynamic_state
+    );
 }

@@ -190,6 +190,7 @@ async fn tdd_multi_gate_approval_and_pcall_sticky_approval() {
             description: None,
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
     config.actions.insert(
@@ -201,6 +202,7 @@ async fn tdd_multi_gate_approval_and_pcall_sticky_approval() {
             description: None,
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
 
@@ -661,6 +663,7 @@ for line in sys.stdin:
             description: Some("Check MCP env isolation".to_owned()),
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
 

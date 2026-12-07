@@ -250,6 +250,7 @@ async fn e2e_02_write_staleness_cascade_and_oracle_verification() {
             description: None,
             timeout_secs: None,
             network: false,
+            rules: Vec::new(),
         },
     );
     cfg.oracles.insert("check_answer".to_owned(), oracle_cfg);

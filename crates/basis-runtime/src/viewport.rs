@@ -21,7 +21,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
    - End with `reply(text)` to answer the user and pause for input (prefer `reply()` in interactive sessions).
    - End with `done(summary)` to finish a subagent or terminate the session.
    - Emit neither to take another autonomous turn (`Continue`).
-6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. In sandboxed `shell`, write scratch files under `$TMPDIR` (never `/tmp`). If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
+6. **Sandbox & Recovery:** Luau is sandboxed (no `os`/`io`). Check the Viewport header (`Sandbox: mode=rw|readonly shell_net=on|rules|off`) or `query({ capabilities = "shell" })` before network commands—do not retry offline timeouts. In sandboxed `shell`, write scratch files under `$TMPDIR` (never `/tmp`). If `last_turn_error` is present, partial writes were rolled back; fix the cause and continue.
 
 ## Guest Luau Syscall API
 - `Cell`: `{ id, key, provenance, value, depends_on, receipt }` (`provenance`: `"Inferred" | "Observed" | "Asserted" | "Verified" | "Stale"`)
@@ -154,6 +154,18 @@ impl ViewportState {
     }
 }
 
+/// Effective outbound network state for `act("shell", ...)` surfaced in the Viewport header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellNetworkState {
+    /// Global `[actions.shell] network = true` with non-empty `network_hosts`.
+    On,
+    /// Global `network = false`, with at least one `[[actions.shell.rules]]` enabling `network = true`
+    /// and non-empty `network_hosts`.
+    Rules,
+    /// No shell network permitted (offline or attenuated timeline without `network_hosts`).
+    Off,
+}
+
 /// Inputs for the uncached dynamic turn-state section.
 #[derive(Debug, Clone)]
 pub struct DynamicTurnInput<'a> {
@@ -162,7 +174,7 @@ pub struct DynamicTurnInput<'a> {
     pub recent_observed_or_stale: &'a [CellId],
     pub latest_asserted: &'a [CellId],
     pub last_turn_error: Option<&'a str>,
-    pub shell_network_enabled: bool,
+    pub shell_network: ShellNetworkState,
     /// Non-builtin `act()` actions permitted on the active timeline (e.g. `"npm_view(net)"`).
     pub extra_actions: &'a [String],
     /// Pre-formatted 1-turn ephemeral projected context slice (`.basis/projections/*.md`).
@@ -474,10 +486,10 @@ fn format_dynamic_state(
     } else {
         "rw"
     };
-    let net_str = if dynamic.shell_network_enabled {
-        "on"
-    } else {
-        "off"
+    let net_str = match dynamic.shell_network {
+        ShellNetworkState::On => "on",
+        ShellNetworkState::Rules => "rules",
+        ShellNetworkState::Off => "off",
     };
     let mut sandbox_line = format!("Sandbox: mode={mode_str} shell_net={net_str}");
     if !dynamic.extra_actions.is_empty() {
