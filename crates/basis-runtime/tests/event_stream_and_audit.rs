@@ -853,3 +853,118 @@ query({ pin = { c.id }, ephemeral = true })
         "empty Recent Observed / Stale Cells header should be omitted when all recent cells are already pinned"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn await_all_materializes_child_result_in_parent_store_for_pinning_and_deps() {
+    struct ChildRouterLlm {
+        parent: Mutex<VecDeque<String>>,
+        child: Mutex<VecDeque<String>>,
+    }
+
+    impl LlmClient for ChildRouterLlm {
+        fn model(&self) -> &str {
+            "claude-opus-5-5"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            viewport: &'a RenderedViewport,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>> {
+            let is_child = viewport
+                .dynamic_state
+                .contains("Active Timeline: changelog-analyst");
+            let next = if is_child {
+                self.child.lock().unwrap().pop_front()
+            } else {
+                self.parent.lock().unwrap().pop_front()
+            };
+            Box::pin(async move {
+                let raw_text = next.ok_or_else(|| {
+                    RuntimeError::Config("ChildRouterLlm exhausted".to_owned())
+                })?;
+                Ok(LlmResponse {
+                    raw_text,
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 40,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    },
+                    model: "claude-opus-5-5".to_owned(),
+                })
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let parent_t1 = r#"```lua
+local h = spawn({ name = "changelog-analyst", prompt = "Summarize astro 5-7" })
+local res = await_all(h)
+query({ pin = { res.id }, ephemeral = true })
+put("report:astro", "derived:" .. res.value, { deps = { res.id } })
+```"#;
+    let parent_t2 = r#"```lua
+local r = peek("report:astro")
+assert(r ~= nil and r.value == "derived:astro-changelog-summary")
+done(r.value)
+```"#;
+    let child_t1 = r#"```lua
+done("astro-changelog-summary")
+```"#;
+
+    let llm = Arc::new(ChildRouterLlm {
+        parent: Mutex::new(VecDeque::from([
+            parent_t1.to_owned(),
+            parent_t2.to_owned(),
+        ])),
+        child: Mutex::new(VecDeque::from([child_t1.to_owned()])),
+    });
+
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            projections_dir: None,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        llm,
+    )
+    .unwrap();
+
+    // Turn 1: spawn + await_all + ephemeral pin + put with dep on res.id must succeed without error!
+    match rt.step_turn().await.unwrap() {
+        StepOutcome::Continue { audit_entry, .. } => {
+            assert_eq!(
+                audit_entry.outcome,
+                AuditOutcomeSummary::Continue,
+                "await_all + pin(res.id) must not fail: {:?}",
+                audit_entry.outcome
+            );
+        }
+        other => panic!("expected Continue, got {other:?}"),
+    }
+
+    // Viewport for Turn 2 must show the ephemerally pinned child result under Ephemeral Lenses.
+    let vp2 = rt.render_current_viewport().unwrap();
+    assert!(
+        vp2.dynamic_state.contains("astro-changelog-summary")
+            && vp2.dynamic_state.contains("key=spawn:changelog-analyst"),
+        "expected materialized child cell in Ephemeral Lenses, got:\n{}",
+        vp2.dynamic_state
+    );
+
+    match rt.step_turn().await.unwrap() {
+        StepOutcome::Done { summary, .. } => {
+            assert_eq!(summary, "derived:astro-changelog-summary");
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+}

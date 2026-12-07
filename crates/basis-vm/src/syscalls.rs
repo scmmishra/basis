@@ -851,9 +851,26 @@ fn syscall_await_all(
 
     let cells = c.host.spawner.await_all(&handles)?;
     let mut results = MultiValue::new();
-    for cell in &cells {
+    for (idx, cell) in cells.iter().enumerate() {
         let payload = c.store.read_blob(cell.payload_ref())?;
-        let lua_cell = cell_to_lua(lua, cell, &payload).map_err(map_lua_err)?;
+        // Materialize the child timeline's final cell into the parent's active timeline
+        // so `query({ pin = { res.id } })`, `get(res.id)`, and `{ deps = { res.id } }` work seamlessly.
+        let materialized = if let Some(existing) = c.store.peek(cell.id()).cloned() {
+            let _ = c.store.get(existing.id())?;
+            existing
+        } else {
+            let key = handles
+                .get(idx)
+                .map(|h| format!("spawn:{}", h.timeline))
+                .or_else(|| cell.key().map(ToOwned::to_owned));
+            let stored = c.store.put_observed(key, &payload, Vec::new())?;
+            let _ = c.store.get(stored.id())?;
+            stored
+        };
+        if !c.fresh_observations.contains(&materialized.id()) {
+            c.fresh_observations.push(materialized.id());
+        }
+        let lua_cell = cell_to_lua(lua, &materialized, &payload).map_err(map_lua_err)?;
         results.push_back(Value::Table(lua_cell));
     }
     Ok(results)
