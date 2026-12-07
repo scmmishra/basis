@@ -34,7 +34,7 @@ pub const STATIC_SYSTEM_PROMPT: &str = r#"You are an autonomous agent executing 
   - Discover MCP/other actions via `query({ capabilities = "prefix.*" })`.
 - `verify(oracle, { target = cell.id }) -> { passed, summary, promoted_cell }`
 - `fork(name)` | `checkout(name)` | `merge(branch [, { targets = { ... } }])` | `drop_timeline(name, reason)`
-- `spawn(opts) -> Handle` | `await_all(h1, ...) -> Cell...`
+- `spawn({ name, prompt [, capabilities, budget, model] }) -> Handle` | `await_all(h1, ...) -> Cell...`
 - `require("skills.<name>")` (read-only skills in `.basis/skills/`)
 - `reply(text)` | `done(summary)`"#;
 

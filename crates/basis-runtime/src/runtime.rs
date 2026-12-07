@@ -1466,16 +1466,47 @@ async fn run_child_loop_async<L: LlmClient + 'static>(
             };
         }
     };
-    if let Some(p) = prompt {
-        if let Err(e) = child_rt.submit_user_message(&p) {
-            return ChildRunOutcome {
-                result: Err(e),
-                spent: BudgetSpend::default(),
-            };
-        }
+    let framed_prompt = match prompt {
+        Some(p) if !p.trim().is_empty() => format!(
+            "[Subagent Task — headless timeline: finish with done(summary), never reply()]\n{p}"
+        ),
+        _ => "[Subagent Task — headless timeline: finish with done(summary), never reply()]"
+            .to_owned(),
+    };
+    if let Err(e) = child_rt.submit_user_message(&framed_prompt) {
+        return ChildRunOutcome {
+            result: Err(e),
+            spent: BudgetSpend::default(),
+        };
     }
 
-    let outcome_res = child_rt.run_until_pause(max_turns).await;
+    let mut recovered_reply = false;
+    let mut outcome_res: Result<StepOutcome, RuntimeError> = Err(RuntimeError::Config(format!(
+        "child timeline exceeded max_turns ({max_turns}) without done()"
+    )));
+    for _ in 0..max_turns {
+        match child_rt.step_turn().await {
+            Ok(StepOutcome::Continue { .. }) => continue,
+            Ok(StepOutcome::Reply { .. })
+                if !recovered_reply && child_rt.budget().remaining_turns() > 0 =>
+            {
+                recovered_reply = true;
+                child_rt.last_turn_error = Some(
+                    "Headless subagent cannot pause on reply(); return your final answer via done(summary)."
+                        .to_owned(),
+                );
+                continue;
+            }
+            Ok(other) => {
+                outcome_res = Ok(other);
+                break;
+            }
+            Err(err) => {
+                outcome_res = Err(err);
+                break;
+            }
+        }
+    }
     let spent = BudgetSpend {
         tokens: child_rt.budget().spent_tokens(),
         usd_cents: child_rt.budget().spent_usd_cents(),

@@ -433,3 +433,126 @@ done("reused=" .. c.value)
         other => panic!("expected Done('reused=^4.15.11'), got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_receives_headless_framing_and_recovers_from_accidental_reply() {
+    use std::collections::BTreeMap;
+
+    struct RoutedMockLlm {
+        parent: Mutex<VecDeque<String>>,
+        children: Mutex<BTreeMap<String, VecDeque<String>>>,
+        child_viewports: Mutex<Vec<RenderedViewport>>,
+    }
+
+    impl LlmClient for RoutedMockLlm {
+        fn model(&self) -> &str {
+            "claude-opus-5-5"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            viewport: &'a RenderedViewport,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>> {
+            let tl = viewport
+                .dynamic_state
+                .lines()
+                .find_map(|l| l.strip_prefix("Active Timeline: "))
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("main");
+            let script = if tl == "main" {
+                self.parent.lock().unwrap().pop_front()
+            } else {
+                self.child_viewports.lock().unwrap().push(viewport.clone());
+                self.children
+                    .lock()
+                    .unwrap()
+                    .get_mut(tl)
+                    .and_then(VecDeque::pop_front)
+            };
+            Box::pin(async move {
+                let raw_text = script
+                    .ok_or_else(|| RuntimeError::Config(format!("no script for timeline '{tl}'")))?;
+                Ok(LlmResponse {
+                    raw_text,
+                    usage: TokenUsage {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                    },
+                    model: "claude-opus-5-5".to_owned(),
+                })
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let parent_script = r#"```lua
+local h = spawn({
+    name = "research",
+    prompt = "Check astro latest version",
+    budget = { max_tokens = 10000, max_usd_cents = 100, max_wall_secs = 60, max_turns = 3 },
+})
+local res = await_all(h)
+done("child=" .. res.value)
+```"#;
+
+    // Child Turn 1 accidentally calls reply(); Turn 2 recovers and calls done().
+    let child_t1 = r#"```lua
+reply("oops called reply instead of done")
+```"#;
+    let child_t2 = r#"```lua
+done("astro=7.4.14")
+```"#;
+
+    let mut children = BTreeMap::new();
+    children.insert(
+        "research".to_owned(),
+        VecDeque::from([child_t1.to_owned(), child_t2.to_owned()]),
+    );
+    let llm = Arc::new(RoutedMockLlm {
+        parent: Mutex::new(VecDeque::from([parent_script.to_owned()])),
+        children: Mutex::new(children),
+        child_viewports: Mutex::new(Vec::new()),
+    });
+
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir,
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        Arc::clone(&llm),
+    )
+    .unwrap();
+
+    match rt.step_turn().await.unwrap() {
+        StepOutcome::Done { summary, .. } => assert_eq!(summary, "child=astro=7.4.14"),
+        other => panic!("expected Done('child=astro=7.4.14'), got {other:?}"),
+    }
+
+    let child_vps = llm.child_viewports.lock().unwrap();
+    assert_eq!(child_vps.len(), 2);
+    assert!(
+        child_vps[0]
+            .dynamic_state
+            .contains("headless timeline: finish with done(summary), never reply()"),
+        "child Turn 1 must receive explicit headless framing, got:\n{}",
+        child_vps[0].dynamic_state
+    );
+    assert!(
+        child_vps[1]
+            .dynamic_state
+            .contains("Headless subagent cannot pause on reply()"),
+        "child Turn 2 must receive recovery error after accidental reply(), got:\n{}",
+        child_vps[1].dynamic_state
+    );
+}

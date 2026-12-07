@@ -729,7 +729,10 @@ fn syscall_verify(
     Ok(res_tbl)
 }
 
+const KNOWN_SPAWN_KEYS: &[&str] = &["name", "prompt", "capabilities", "budget", "model"];
+
 fn syscall_spawn(lua: &Lua, c: &mut TurnContext<'_, '_>, opts: Table) -> Result<Table, VmError> {
+    validate_known_table_keys("spawn", &opts, KNOWN_SPAWN_KEYS)?;
     let name = opt_string_field("spawn", &opts, "name")?.ok_or_else(|| VmError::InvalidArgument {
         syscall: "spawn".to_owned(),
         detail: "missing required string field 'name'".to_owned(),
@@ -997,14 +1000,36 @@ fn format_act_syscall_detail(action: &str, args: &serde_json::Value) -> String {
         .or_else(|| args.get("cmd"))
         .and_then(serde_json::Value::as_str)
     {
-        let single_line = cmd.lines().next().unwrap_or(cmd).trim();
-        let truncated: String = single_line.chars().take(48).collect();
-        if single_line.chars().count() > 48 {
-            return format!("{action} {truncated}…");
+        return format_truncated_action_arg(action, cmd);
+    }
+    if let Some(obj) = args.as_object() {
+        for preferred in ["package", "query", "target", "name", "url"] {
+            if let Some(val) = obj.get(preferred).and_then(serde_json::Value::as_str) {
+                if !val.trim().is_empty() {
+                    return format_truncated_action_arg(action, val);
+                }
+            }
         }
-        return format!("{action} {truncated}");
+        if let Some((_, val)) = obj
+            .iter()
+            .find(|(_, v)| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+        {
+            if let Some(s) = val.as_str() {
+                return format_truncated_action_arg(action, s);
+            }
+        }
     }
     action.to_owned()
+}
+
+fn format_truncated_action_arg(action: &str, raw: &str) -> String {
+    let single_line = raw.lines().next().unwrap_or(raw).trim();
+    let truncated: String = single_line.chars().take(48).collect();
+    if single_line.chars().count() > 48 {
+        format!("{action} {truncated}…")
+    } else {
+        format!("{action} {truncated}")
+    }
 }
 
 fn map_setup_err(err: mlua::Error) -> VmError {

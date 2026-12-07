@@ -824,3 +824,62 @@ fn json_decode_encode_and_act_auto_read_set_provenance() {
         .unwrap_err();
     assert!(matches!(err, VmError::InvalidArgument { .. }));
 }
+
+#[test]
+fn spawn_rejects_unknown_option_keys_and_formats_custom_action_detail() {
+    let dir = TempDir::new().unwrap();
+    let mut store = open_test_store(&dir, &["read_file", "npm_view"], &[]);
+    let vm = BasisVm::default();
+
+    struct EchoAction;
+    impl ActionHandler for EchoAction {
+        fn execute(
+            &mut self,
+            request: &ActionRequest,
+            _capabilities: &CapabilitySet,
+        ) -> Result<ActionOutput, VmError> {
+            Ok(ActionOutput {
+                key: Some(format!("action:{}", request.action)),
+                payload: b"{}".to_vec(),
+            })
+        }
+    }
+
+    let mut actions = EchoAction;
+    let mut oracles = MockOracleHandler::new(true);
+    let mut spawner = MockSpawnHandler::new();
+    let mut host = HostCallbacks {
+        actions: &mut actions,
+        oracles: &mut oracles,
+        spawner: &mut spawner,
+    };
+
+    // Misspelled `task` key instead of `prompt` must fail immediately without calling spawner.
+    let err = vm
+        .eval_turn(
+            r#"spawn({ name = "astro_v5", task = "research astro 5" })"#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VmError::InvalidArgument { ref syscall, ref detail } if syscall == "spawn" && detail.contains("task")),
+        "expected InvalidArgument for unknown spawn key 'task', got {err:?}"
+    );
+    let outcome = vm
+        .eval_turn(
+            r#"act("npm_view", { package = "astro" })"#,
+            &mut store,
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        outcome
+            .syscalls
+            .iter()
+            .any(|s| s.name == "act" && s.detail == "npm_view astro"),
+        "expected SyscallRecord detail 'npm_view astro', got {:?}",
+        outcome.syscalls
+    );
+    assert!(spawner.requests.is_empty());
+}
