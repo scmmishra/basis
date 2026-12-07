@@ -1,3 +1,5 @@
+mod log_fmt;
+
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -90,7 +92,10 @@ async fn run() -> Result<(), String> {
             let readonly = args[1..].iter().any(|a| a == "--readonly");
             cmd_tui(&cwd, readonly).await
         }
-        "log" => cmd_log(&cwd),
+        "log" => {
+            let full = args[1..].iter().any(|a| a == "--full" || a == "-v");
+            cmd_log(&cwd, full)
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
@@ -109,7 +114,7 @@ fn print_usage() {
            basis init                Initialize .basis/ store and starter basis.toml\n  \
            basis chat [--readonly]   Start an interactive Read-Eval-Render session\n  \
            basis tui [--readonly]    Launch the 2-column ambient terminal workbench\n  \
-           basis log                 Inspect the persisted audit trail and cell provenance"
+           basis log [--full]        Inspect the persisted audit trail and cell provenance"
     );
 }
 
@@ -443,60 +448,15 @@ fn print_turn_stats(
     );
 }
 
-fn cmd_log(cwd: &Path) -> Result<(), String> {
+fn cmd_log(cwd: &Path, full: bool) -> Result<(), String> {
     let store_dir = cwd.join(".basis");
     let audit_log = AuditLog::new(store_dir.join("audit.jsonl"));
     let entries = audit_log
         .read_all()
         .map_err(|e| format!("failed to read audit log: {e}"))?;
 
-    if entries.is_empty() {
-        println!("No audit entries recorded yet.");
-    } else {
-        let distinct_turns: std::collections::BTreeSet<u64> =
-            entries.iter().map(|e| e.turn).collect();
-        let total_tokens: u64 = entries.iter().map(|e| e.usage.total_tokens()).sum();
-        let total_cache_r: u64 = entries.iter().map(|e| e.usage.cache_read_input_tokens).sum();
-        let total_cents: u64 = entries.iter().map(|e| e.usd_cents).sum();
-
-        println!(
-            "=== Basis Audit Trail ({} turns, {} entries) ===",
-            distinct_turns.len(),
-            entries.len()
-        );
-        for entry in &entries {
-            let syscalls: Vec<String> = entry
-                .syscalls
-                .iter()
-                .map(|s| format!("{}({})", s.name, s.detail))
-                .collect();
-            println!(
-                "Turn {} [{}] pin={} viewport={} tokens={} (cache_w={}, cache_r={}) cost={}c",
-                entry.turn,
-                entry.timeline,
-                entry.snapshot_pin,
-                &entry.viewport_hash.to_hex()[..12],
-                entry.usage.total_tokens(),
-                entry.usage.cache_creation_input_tokens,
-                entry.usage.cache_read_input_tokens,
-                entry.usd_cents
-            );
-            println!(
-                "  syscalls: {}",
-                if syscalls.is_empty() {
-                    "<none>".to_owned()
-                } else {
-                    syscalls.join(", ")
-                }
-            );
-            println!("  outcome:  {:?}", entry.outcome);
-        }
-        println!(
-            "Total: {total_tokens} tokens (cache_r={total_cache_r}) · ${}.{:02}",
-            total_cents / 100,
-            total_cents % 100
-        );
-    }
+    let opts = log_fmt::LogRenderOptions::detect(full);
+    print!("{}", log_fmt::format_audit_log(&entries, opts));
 
     if store_dir.join("meta.redb").is_file() {
         match BasisStore::open(&store_dir) {
@@ -507,27 +467,15 @@ fn cmd_log(cwd: &Path) -> Result<(), String> {
                 let cells = store
                     .query(&QueryFilter::all())
                     .map_err(|e| format!("failed to query cells: {e}"))?;
-                println!(
-                    "\n=== Active Timeline '{}' Cells ({}) ===",
-                    store.active_timeline().name(),
-                    cells.len()
+                print!(
+                    "{}",
+                    log_fmt::format_timeline_cells(store.active_timeline().name(), &cells, opts)
                 );
-                for cell in cells {
-                    println!(
-                        "  [{} | {} | key={}] deps={}",
-                        &cell.id().to_string()[..12],
-                        cell.provenance(),
-                        cell.key().unwrap_or("<anonymous>"),
-                        cell.depends_on().len()
-                    );
-                }
             }
             Err(err) => {
                 let msg = err.to_string();
                 if msg.contains("Database already open") || msg.contains("Cannot acquire lock") {
-                    println!(
-                        "\n(Note: .basis/meta.redb is locked by an active Basis session; showing audit trail only.)"
-                    );
+                    print!("{}", log_fmt::format_locked_store_notice(opts));
                 } else {
                     return Err(format!("failed to open .basis/ store: {err}"));
                 }
