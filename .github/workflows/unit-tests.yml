@@ -1,0 +1,116 @@
+name: Unit & Invariant Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  GIT_AUTHOR_NAME: "Basis CI"
+  GIT_AUTHOR_EMAIL: "ci@basis.local"
+  GIT_COMMITTER_NAME: "Basis CI"
+  GIT_COMMITTER_EMAIL: "ci@basis.local"
+
+jobs:
+  lint-and-invariants:
+    name: Clippy, Panic Audit & Crate Boundaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Audit zero panics/unwraps in crates/*/src/
+        run: |
+          if grep -rnE '\.(unwrap|expect)\(|panic!\(' crates/*/src/; then
+            echo "ERROR: found forbidden panic/unwrap/expect in crates/*/src/" >&2
+            exit 1
+          fi
+          echo "OK: zero panics/unwraps in crates/*/src/"
+
+      - name: Verify crate boundaries (pure basis-core, sync basis-vm)
+        run: |
+          if cargo tree -p basis-core --edges normal | grep -qE '\b(tokio|redb|mlua|reqwest)\b'; then
+            echo "ERROR: basis-core must remain pure (no I/O, async, DB, or VM deps)" >&2
+            exit 1
+          fi
+          if cargo tree -p basis-vm --edges normal | grep -qE '\btokio\b'; then
+            echo "ERROR: basis-vm must remain synchronous and tokio-free" >&2
+            exit 1
+          fi
+          echo "OK: crate boundaries intact"
+
+  unit-tests:
+    name: Unit & Integration (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install bubblewrap sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Test basis-core (invariants & refinement proofs)
+        run: cargo test -p basis-core
+
+      - name: Test basis-store (truth engine)
+        run: cargo test -p basis-store --test truth_engine
+
+      - name: Test basis-vm (sandbox & syscalls)
+        run: cargo test -p basis-vm
+
+      - name: Test basis-host (actions, overlays, sandbox, oracles)
+        run: cargo test -p basis-host
+
+      - name: Test basis-tui (headless render)
+        run: cargo test -p basis-tui --test tui_render
+
+      - name: Test basis-runtime (integration, hardening, projections)
+        run: |
+          cargo test -p basis-runtime \
+            --test runtime_integration \
+            --test hardening_and_mcp \
+            --test event_stream_and_audit \
+            --test review2_tdd \
+            --test projections_and_inspect_tdd
+
+  deterministic-simulation:
+    name: Deterministic Simulation (basis-store)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run deterministic simulation tests
+        run: cargo test -p basis-store --test deterministic_simulation

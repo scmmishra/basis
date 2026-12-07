@@ -1,0 +1,60 @@
+name: E2E Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  GIT_AUTHOR_NAME: "Basis CI"
+  GIT_AUTHOR_EMAIL: "ci@basis.local"
+  GIT_COMMITTER_NAME: "Basis CI"
+  GIT_COMMITTER_EMAIL: "ci@basis.local"
+
+jobs:
+  e2e:
+    name: E2E Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install bubblewrap sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc -- true
+
+      - name: Phase 5 E2E suite
+        run: cargo test -p basis-runtime --test phase5_e2e
+
+      - name: E2E Scope A — Truth, Merge, Persistence & GC
+        run: cargo test -p basis-runtime --test e2e_truth_and_persistence
+
+      - name: E2E Scope B — Host Isolation, Sandbox, Oracles & MCP
+        run: cargo test -p basis-runtime --test e2e_host_sandbox_and_mcp
+
+      - name: E2E Scope C — Runtime Loop, Viewport, Approvals & HTTP
+        run: cargo test -p basis-runtime --test e2e_runtime_loop_and_http
+
+      - name: E2E Scope D — TUI Event Stream, Slash Commands, Unicode & PTY Panic
+        run: cargo test -p basis-tui --test e2e_tui
