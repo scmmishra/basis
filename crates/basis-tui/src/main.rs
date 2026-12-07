@@ -44,7 +44,8 @@ async fn launch() -> Result<(), String> {
     };
 
     let client = AnthropicClient::from_ant_profile(&config.llm.model, config.llm.max_tokens)
-        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?
+        .with_effort(config.llm.effort.clone());
 
     let caps = if readonly {
         readonly_capabilities()

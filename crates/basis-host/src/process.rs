@@ -190,6 +190,7 @@ pub(crate) fn run_command_bounded(
             .env("all_proxy", &proxy_url)
             .env("NO_PROXY", "")
             .env("no_proxy", "")
+            .env("NODE_USE_ENV_PROXY", "1")
             .env("npm_config_proxy", &proxy_url)
             .env("npm_config_https_proxy", &proxy_url);
     }

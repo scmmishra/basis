@@ -52,6 +52,7 @@ impl ScriptedLlm {
                     cache_read_input_tokens: 0,
                 },
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
             .collect();
         Self {
@@ -139,6 +140,7 @@ impl LlmClient for RoutedScriptedLlm {
                     cache_read_input_tokens: 0,
                 },
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
         })
     }

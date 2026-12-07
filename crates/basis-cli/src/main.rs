@@ -20,17 +20,17 @@ const STARTER_BASIS_TOML: &str = r#"# Basis kernel host & LLM configuration
 
 [llm]
 model = "claude-opus-5-5"
-max_tokens = 4096
+max_tokens = 32768
 viewport_token_budget = 32000
 
 [actions.read_file]
 approval = "auto"
 
 [actions.write_file]
-approval = "human"
+approval = "human"          # auto-allowed inside isolated CoW fork(); set fork_approval to override
 
 [actions.edit_file]
-approval = "human"
+approval = "human"          # auto-allowed inside isolated CoW fork(); set fork_approval to override
 
 [actions.shell]
 timeout_secs = 30
@@ -152,7 +152,8 @@ async fn cmd_chat(cwd: &Path, readonly: bool) -> Result<(), String> {
     };
 
     let client = AnthropicClient::from_ant_profile(&config.llm.model, config.llm.max_tokens)
-        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?
+        .with_effort(config.llm.effort.clone());
     let profile_name = client.profile_name().to_owned();
 
     let caps = if readonly {
@@ -365,7 +366,8 @@ async fn cmd_tui(cwd: &Path, readonly: bool) -> Result<(), String> {
     };
 
     let client = AnthropicClient::from_ant_profile(&config.llm.model, config.llm.max_tokens)
-        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?;
+        .map_err(|e| format!("failed to initialize Anthropic client: {e}"))?
+        .with_effort(config.llm.effort.clone());
 
     let caps = if readonly {
         readonly_capabilities()

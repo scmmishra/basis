@@ -611,11 +611,11 @@ fn write_http_error(
     body: &str,
 ) -> io::Result<()> {
     let body_line = format!("{body}\n");
-    write!(
-        stream,
+    let resp = format!(
         "HTTP/1.1 {code} {reason_phrase}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body_line.len(),
         body_line
-    )?;
+    );
+    stream.write_all(resp.as_bytes())?;
     stream.flush()
 }

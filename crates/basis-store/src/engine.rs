@@ -146,6 +146,45 @@ impl BasisStore {
         self.active.graph.snapshot()
     }
 
+    /// Looks up any persisted timeline by name.
+    pub fn get_timeline(&self, name: &str) -> Result<Timeline, StoreError> {
+        self.db
+            .get_timeline(name)?
+            .map(|r| r.timeline)
+            .ok_or_else(|| StoreError::TimelineNotFound(name.to_owned()))
+    }
+
+    /// Walks persisted timeline parent links upward from `name` while each parent holds
+    /// the exact same non-depth capability permissions (`fs_globs`, `act_verbs`, `oracles`,
+    /// `network_hosts`), stopping immediately at any attenuation boundary or true root.
+    ///
+    /// This lets an unattenuated CoW `fork()` return to its parent (e.g. `main`) to `merge()`,
+    /// while guaranteeing an attenuated child timeline can never climb above its attenuation
+    /// boundary even after reopening the store.
+    pub fn capability_root_timeline_for(&self, name: &str) -> Result<Timeline, StoreError> {
+        let mut visited = BTreeSet::new();
+        let mut current = self.get_timeline(name)?;
+        visited.insert(current.name().to_owned());
+
+        while let Some(parent_name) = current.parent() {
+            if !visited.insert(parent_name.to_owned()) {
+                break;
+            }
+            let parent = self.get_timeline(parent_name)?;
+            let cur_caps = current.capabilities();
+            let par_caps = parent.capabilities();
+            let same_permissions = cur_caps.fs_globs == par_caps.fs_globs
+                && cur_caps.act_verbs == par_caps.act_verbs
+                && cur_caps.oracles == par_caps.oracles
+                && cur_caps.network_hosts == par_caps.network_hosts;
+            if !same_permissions {
+                break;
+            }
+            current = parent;
+        }
+        Ok(current)
+    }
+
     /// Lists all timeline names currently present in the store.
     pub fn list_timelines(&self) -> Result<Vec<String>, StoreError> {
         let mut names: Vec<String> = self

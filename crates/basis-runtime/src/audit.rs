@@ -33,6 +33,9 @@ pub struct AuditEntry {
     pub pinned_lenses: Vec<CellId>,
     pub usage: TokenUsage,
     pub usd_cents: u64,
+    /// Optional provider stop reason (e.g. `"end_turn"`, `"max_tokens"`, `"refusal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     pub outcome: AuditOutcomeSummary,
 }
 

@@ -70,6 +70,7 @@ impl ScriptedLlm {
                     cache_read_input_tokens: 0,
                 },
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
             .collect();
         Self {
@@ -122,6 +123,7 @@ impl TimelineRoutedLlm {
                     raw_text: s.to_owned(),
                     usage,
                     model: "claude-opus-5-5".to_owned(),
+                    stop_reason: None,
                 })
                 .collect();
             map.insert(timeline.to_owned(), queue);

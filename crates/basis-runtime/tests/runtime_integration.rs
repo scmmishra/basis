@@ -53,6 +53,7 @@ impl ScriptedLlm {
                     cache_read_input_tokens: 0,
                 },
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
             .collect();
         Self {
@@ -291,6 +292,7 @@ async fn anthropic_client_sends_exact_cache_control_breakpoints_and_debits_budge
     // (1) system block 0 has cache_control = ephemeral
     assert_eq!(body["model"], "claude-opus-5-5");
     assert_eq!(body["max_tokens"], 2048);
+    assert!(body.get("output_config").is_none());
     assert_eq!(body["system"][0]["type"], "text");
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
 
@@ -763,4 +765,64 @@ async fn ant_oauth_refreshes_expired_token_and_persists_credentials_atomically()
     assert_eq!(saved["access_token"], "fresh-access-token-999");
     assert_eq!(saved["refresh_token"], "rotated-refresh-token-xyz");
     assert_eq!(saved["account_email"], "dev@example.com");
+}
+
+#[tokio::test]
+async fn anthropic_client_forwards_effort_and_parses_stop_reason() {
+    let ant_dir = TempDir::new().unwrap();
+    let reply_body = r#"{
+        "id": "msg_02effort",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "stop_reason": "max_tokens",
+        "content": [
+            {"type": "thinking", "thinking": "deep reasoning that hit ceiling"}
+        ],
+        "usage": {
+            "input_tokens": 500,
+            "output_tokens": 8192,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 1000
+        }
+    }"#;
+
+    let (base_url, server_task) = spawn_mock_anthropic_server(vec![(200, reply_body.to_owned())]).await;
+    write_mock_ant_profile(
+        ant_dir.path(),
+        "default",
+        &base_url,
+        "oauth-access-token-effort",
+        None,
+        None,
+        None,
+    );
+
+    let client = AnthropicClient::from_ant_config_dir(
+        ant_dir.path(),
+        None,
+        None,
+        "claude-opus-5-5",
+        8192,
+    )
+    .unwrap()
+    .with_effort(Some("medium".to_owned()));
+
+    let vp = RenderedViewport {
+        system_prompt: "sys".to_owned(),
+        pinned_lenses: "pins".to_owned(),
+        dynamic_state: "dyn".to_owned(),
+        viewport_hash: basis_core::Hash::of(b"vp"),
+        estimated_pinned_tokens: 5,
+        is_overflow: false,
+    };
+
+    let resp = client.complete(&vp).await.unwrap();
+    assert_eq!(resp.stop_reason.as_deref(), Some("max_tokens"));
+    assert!(resp.raw_text.is_empty());
+    assert_eq!(resp.usage.output_tokens, 8192);
+
+    let requests = server_task.await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["output_config"]["effort"], "medium");
 }

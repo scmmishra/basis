@@ -91,6 +91,7 @@ impl LlmClient for ScriptedLlm {
                 raw_text,
                 usage,
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
         })
     }

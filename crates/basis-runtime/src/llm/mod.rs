@@ -75,6 +75,8 @@ pub struct LlmResponse {
     pub raw_text: String,
     pub usage: TokenUsage,
     pub model: String,
+    /// Optional provider stop reason (e.g. `"end_turn"`, `"max_tokens"`, `"refusal"`).
+    pub stop_reason: Option<String>,
 }
 
 /// Async LLM provider abstraction implemented by [`anthropic::AnthropicClient`] and test mocks.
@@ -85,6 +87,25 @@ pub trait LlmClient: Send + Sync {
         &'a self,
         viewport: &'a RenderedViewport,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>>;
+}
+
+/// Extracts the single fenced ```lua block from an [`LlmResponse`], enriching protocol
+/// errors when the provider stopped abnormally (most notably `stop_reason == "max_tokens"`).
+pub fn extract_luau_block_from_response(response: &LlmResponse) -> Result<String, RuntimeError> {
+    match extract_luau_block(&response.raw_text) {
+        Ok(script) => Ok(script),
+        Err(RuntimeError::ProtocolError(msg)) => match response.stop_reason.as_deref() {
+            Some("max_tokens") => Err(RuntimeError::ProtocolError(format!(
+                "LLM response truncated at max_tokens (output_tokens={}); raise [llm].max_tokens or emit a more concise ```lua turn script",
+                response.usage.output_tokens
+            ))),
+            Some(reason) if reason != "end_turn" => Err(RuntimeError::ProtocolError(format!(
+                "{msg} (stop_reason={reason})"
+            ))),
+            _ => Err(RuntimeError::ProtocolError(msg)),
+        },
+        Err(err) => Err(err),
+    }
 }
 
 /// Extracts the single fenced ```lua (or ```luau) code block from an assistant response.

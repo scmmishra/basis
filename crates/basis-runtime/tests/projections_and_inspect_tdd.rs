@@ -81,6 +81,7 @@ impl LlmClient for RecordingLlm {
                     cache_read_input_tokens: 100,
                 },
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
         })
     }

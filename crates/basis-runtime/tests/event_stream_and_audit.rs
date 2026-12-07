@@ -48,6 +48,7 @@ impl MockLlm {
                 raw_text: s.to_owned(),
                 usage,
                 model: "claude-opus-5-5".to_owned(),
+                stop_reason: None,
             })
             .collect();
         Self {
@@ -469,6 +470,7 @@ async fn subagent_receives_headless_framing_and_recovers_from_accidental_reply()
                         cache_read_input_tokens: 0,
                     },
                     model: "claude-opus-5-5".to_owned(),
+                    stop_reason: None,
                 })
             })
         }
@@ -580,6 +582,7 @@ async fn spawned_child_forwards_approval_requests_over_event_stream_and_formats_
                         cache_read_input_tokens: 0,
                     },
                     model: "claude-opus-5-5".to_owned(),
+                    stop_reason: None,
                 })
             })
         }
@@ -891,6 +894,7 @@ async fn await_all_materializes_child_result_in_parent_store_for_pinning_and_dep
                         cache_read_input_tokens: 0,
                     },
                     model: "claude-opus-5-5".to_owned(),
+                    stop_reason: None,
                 })
             })
         }
@@ -966,5 +970,225 @@ done("astro-changelog-summary")
             assert_eq!(summary, "derived:astro-changelog-summary");
         }
         other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn max_tokens_stop_reason_surfaces_truncation_error_and_persists_in_audit() {
+    struct TruncatedLlm;
+
+    impl LlmClient for TruncatedLlm {
+        fn model(&self) -> &str {
+            "claude-opus-5-5"
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _viewport: &'a RenderedViewport,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, RuntimeError>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(LlmResponse {
+                    raw_text: String::new(),
+                    usage: TokenUsage {
+                        input_tokens: 2063,
+                        output_tokens: 8192,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 1940,
+                    },
+                    model: "claude-opus-5-5".to_owned(),
+                    stop_reason: Some("max_tokens".to_owned()),
+                })
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let mut rt = BasisRuntime::open(
+        RuntimeConfig {
+            store_root: store_dir.clone(),
+            workspace_root: workspace.clone(),
+            config_base_dir: workspace,
+            projections_dir: None,
+            basis_config: BasisConfig::default(),
+            vm_config: VmConfig::default(),
+            sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+        },
+        root_timeline(&["read_file"]),
+        Arc::new(TruncatedLlm),
+    )
+    .unwrap();
+
+    match rt.step_turn().await.unwrap() {
+        StepOutcome::Continue { audit_entry, .. } => {
+            assert_eq!(audit_entry.stop_reason.as_deref(), Some("max_tokens"));
+            match audit_entry.outcome {
+                AuditOutcomeSummary::Error { message } => {
+                    assert!(
+                        message.contains("truncated at max_tokens")
+                            && message.contains("output_tokens=8192"),
+                        "expected max_tokens truncation message, got: {message}"
+                    );
+                }
+                other => panic!("expected Error outcome, got {other:?}"),
+            }
+        }
+        other => panic!("expected Continue recovery turn, got {other:?}"),
+    }
+
+    // Legacy audit lines without `stop_reason` must still deserialize cleanly.
+    let legacy_json = r#"{"turn":1,"timeline":"main","snapshot_pin":"turn-1","viewport_hash":"0000000000000000000000000000000000000000000000000000000000000000","script":null,"syscalls":[],"pinned_lenses":[],"usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"usd_cents":1,"outcome":{"kind":"continue"}}"#;
+    let parsed: basis_runtime::AuditEntry = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.stop_reason, None);
+}
+
+#[tokio::test]
+async fn multi_turn_fork_checkout_returns_to_main_and_merges_including_after_reopen() {
+    let dir = TempDir::new().unwrap();
+    let workspace = dir.path().join("workspace");
+    let store_dir = workspace.join(".basis");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("base.txt"), "initial\n").unwrap();
+
+    // Initialize a real git repo so `merge()` exercises `merge_overlay_patch` (tracked diff + untracked files).
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Basis Test")
+            .env("GIT_AUTHOR_EMAIL", "test@basis.local")
+            .env("GIT_COMMITTER_NAME", "Basis Test")
+            .env("GIT_COMMITTER_EMAIL", "test@basis.local")
+            .arg("-C")
+            .arg(&workspace)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "base.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let oracle_probe = basis_host::OracleConfig {
+        command: vec!["true".to_owned()],
+        script: None,
+        pinned_hash: basis_core::Hash::of(b"placeholder"),
+        timeout_secs: 30,
+    };
+    let pinned_hash = oracle_probe.compute_hash(&workspace).unwrap().to_hex();
+
+    let cfg = BasisConfig::from_toml_str(&format!(
+        r#"
+[actions.read_file]
+approval = "auto"
+
+[actions.write_file]
+approval = "human"
+
+[actions.edit_file]
+approval = "human"
+
+[oracles.ok_check]
+command = ["true"]
+pinned_hash = "{pinned_hash}"
+timeout_secs = 30
+"#
+    ))
+    .unwrap();
+
+    let mut caps = root_timeline(&["read_file", "write_file", "edit_file"])
+        .capabilities()
+        .clone();
+    caps.oracles.insert("ok_check".to_owned());
+    let root_tl = || Timeline::root("main", caps.clone()).unwrap();
+
+    let turn1_script = r#"```lua
+fork("bun-migration")
+checkout("bun-migration")
+local e = act("edit_file", { path = "base.txt", old_str = "initial", new_str = "updated" })
+local w = act("write_file", { path = "migrated.txt", content = "bun-ok\n" })
+verify("ok_check", { target = w.id })
+```"#;
+    let turn2_script = r#"```lua
+checkout("main")
+merge("bun-migration")
+local c = act("read_file", { path = "migrated.txt" })
+done(json.decode(c.value).content)
+```"#;
+
+    let usage = TokenUsage {
+        input_tokens: 100,
+        output_tokens: 40,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+    };
+
+    // Session 1: fork + checkout + edit_file/write_file (auto-allowed on fork via fork_approval = "auto") + verify.
+    {
+        let llm = Arc::new(MockLlm::new(vec![(turn1_script, usage)]));
+        let mut rt = BasisRuntime::open(
+            RuntimeConfig {
+                store_root: store_dir.clone(),
+                workspace_root: workspace.clone(),
+                config_base_dir: workspace.clone(),
+                projections_dir: None,
+                basis_config: cfg.clone(),
+                vm_config: VmConfig::default(),
+                sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+            },
+            root_tl(),
+            llm,
+        )
+        .unwrap();
+
+        match rt.step_turn().await.unwrap() {
+            StepOutcome::Continue { audit_entry, .. } => {
+                assert_eq!(audit_entry.outcome, AuditOutcomeSummary::Continue);
+                assert_eq!(audit_entry.timeline, "bun-migration");
+            }
+            other => panic!("expected Continue on fork turn 1, got {other:?}"),
+        }
+        assert_eq!(rt.store().active_timeline().name(), "bun-migration");
+        assert!(!workspace.join("migrated.txt").exists());
+        assert_eq!(fs::read_to_string(workspace.join("base.txt")).unwrap(), "initial\n");
+    }
+
+    // Session 2: reopen store while active timeline is still `bun-migration`, then checkout("main") + merge!
+    {
+        let llm = Arc::new(MockLlm::new(vec![(turn2_script, usage)]));
+        let mut rt = BasisRuntime::open(
+            RuntimeConfig {
+                store_root: store_dir.clone(),
+                workspace_root: workspace.clone(),
+                config_base_dir: workspace.clone(),
+                projections_dir: None,
+                basis_config: cfg,
+                vm_config: VmConfig::default(),
+                sandbox_mode: ShellSandboxMode::AllowUnsandboxedFallback,
+            },
+            root_tl(),
+            llm,
+        )
+        .unwrap();
+
+        assert_eq!(rt.store().active_timeline().name(), "bun-migration");
+        match rt.step_turn().await.unwrap() {
+            StepOutcome::Done { summary, .. } => {
+                assert_eq!(summary, "bun-ok");
+            }
+            other => panic!("expected Done after checkout('main') + merge, got {other:?}"),
+        }
+        assert_eq!(rt.store().active_timeline().name(), "main");
+        assert_eq!(
+            fs::read_to_string(workspace.join("migrated.txt")).unwrap(),
+            "bun-ok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("base.txt")).unwrap(),
+            "updated\n"
+        );
     }
 }

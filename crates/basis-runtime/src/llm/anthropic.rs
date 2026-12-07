@@ -67,9 +67,16 @@ struct MessageParam {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct OutputConfig {
+    effort: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct MessagesRequest {
     model: String,
     max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
     system: Vec<TextBlock>,
     messages: Vec<MessageParam>,
 }
@@ -80,6 +87,8 @@ struct MessagesResponse {
     model: String,
     #[serde(default)]
     content: Vec<ResponseContentBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
     #[serde(default)]
     usage: TokenUsage,
 }
@@ -154,6 +163,7 @@ pub struct AnthropicClient {
     base_url: String,
     model: String,
     max_tokens: u32,
+    effort: Option<String>,
     max_transient_retries: u32,
     retry_base_delay: Duration,
     refresh_lock: Arc<AsyncMutex<()>>,
@@ -305,10 +315,25 @@ impl AnthropicClient {
             base_url,
             model: model.into(),
             max_tokens,
+            effort: None,
             max_transient_retries: DEFAULT_MAX_TRANSIENT_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             refresh_lock: Arc::new(AsyncMutex::new(())),
         })
+    }
+
+    /// Sets an optional Anthropic `output_config.effort` dial (e.g. `"low"`, `"medium"`, `"high"`).
+    #[must_use]
+    pub fn with_effort(mut self, effort: Option<String>) -> Self {
+        self.effort = effort.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+        self
     }
 
     /// Overrides the base delay used for exponential backoff on transient HTTP 429/529
@@ -346,6 +371,7 @@ impl AnthropicClient {
         MessagesRequest {
             model: self.model.clone(),
             max_tokens: self.max_tokens,
+            output_config: self.effort.clone().map(|effort| OutputConfig { effort }),
             system: vec![TextBlock {
                 kind: "text",
                 text: viewport.system_prompt.clone(),
@@ -563,6 +589,7 @@ impl LlmClient for AnthropicClient {
                 raw_text,
                 usage: parsed.usage,
                 model,
+                stop_reason: parsed.stop_reason,
             })
         })
     }

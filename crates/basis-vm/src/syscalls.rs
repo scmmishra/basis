@@ -104,13 +104,30 @@ pub(crate) struct TurnContext<'a, 'h> {
 }
 
 impl<'a, 'h> TurnContext<'a, 'h> {
-    pub(crate) fn new(store: &'a mut BasisStore, host: &'a mut HostCallbacks<'h>) -> Self {
-        let turn_root_timeline = store.active_timeline().name().to_owned();
-        let turn_capabilities = store.active_timeline().capabilities().clone();
-        Self {
+    /// Creates a [`TurnContext`] anchored to `session_root_timeline` (e.g. `"main"` for
+    /// an interactive session or the child timeline name for a `spawn()`ed subagent).
+    ///
+    /// Fails closed with [`VmError::TimelineAccessDenied`] if the currently active timeline
+    /// does not descend from (or equal) `session_root_timeline`.
+    pub(crate) fn new_rooted(
+        store: &'a mut BasisStore,
+        host: &'a mut HostCallbacks<'h>,
+        session_root_timeline: &str,
+    ) -> Result<Self, VmError> {
+        let active_name = store.active_timeline().name().to_owned();
+        let allowed = store.is_timeline_descendant_or_eq(session_root_timeline, &active_name)?;
+        if !allowed {
+            return Err(VmError::TimelineAccessDenied {
+                turn_root: session_root_timeline.to_owned(),
+                target: active_name,
+            });
+        }
+        let root_tl = store.get_timeline(session_root_timeline)?;
+        let turn_capabilities = root_tl.capabilities().clone();
+        Ok(Self {
             store,
             host,
-            turn_root_timeline,
+            turn_root_timeline: session_root_timeline.to_owned(),
             turn_capabilities,
             syscalls: Vec::new(),
             pinned_lenses: Vec::new(),
@@ -124,7 +141,7 @@ impl<'a, 'h> TurnContext<'a, 'h> {
             pending_approval: None,
             skill_cache: BTreeMap::new(),
             loading_skills: BTreeSet::new(),
-        }
+        })
     }
 
     pub(crate) fn into_outcome(self) -> TurnOutcome {

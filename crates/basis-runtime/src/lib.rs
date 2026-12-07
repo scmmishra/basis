@@ -15,7 +15,9 @@ pub use events::{PinnedLensSummary, RuntimeEvent, ViewportSummary};
 pub use llm::anthropic::{
     AnthropicClient, ANTHROPIC_API_VERSION, ANTHROPIC_DEFAULT_BASE_URL, OAUTH_API_BETA_HEADER,
 };
-pub use llm::{extract_luau_block, LlmClient, LlmResponse, TokenUsage};
+pub use llm::{
+    extract_luau_block, extract_luau_block_from_response, LlmClient, LlmResponse, TokenUsage,
+};
 pub use projection::{
     format_projected_slice, load_projection_rules, match_projection_rules, parse_projection_rule,
     ProjectionFrontmatter, ProjectionRule, TurnSignals, DEFAULT_MAX_PROJECTION_BYTES,

@@ -96,10 +96,31 @@ impl BasisVm {
         store: &mut BasisStore,
         host: &mut HostCallbacks<'_>,
     ) -> Result<TurnOutcome, (VmError, Box<TurnTrace>)> {
+        let active_name = store.active_timeline().name().to_owned();
+        self.eval_turn_with_session_root(script, store, host, &active_name)
+    }
+
+    /// Evaluates one guest Luau script turn anchored to `session_root_timeline`.
+    ///
+    /// `checkout()` and `drop_timeline()` are permitted anywhere inside the subtree rooted
+    /// at `session_root_timeline` (e.g. an interactive session rooted at `"main"` can check
+    /// out a fork, work across multiple turns, then check out `"main"` again to `merge()`),
+    /// while a spawned child runtime rooted at its child timeline can never escape to its
+    /// parent or siblings.
+    pub fn eval_turn_with_session_root(
+        &self,
+        script: &str,
+        store: &mut BasisStore,
+        host: &mut HostCallbacks<'_>,
+        session_root_timeline: &str,
+    ) -> Result<TurnOutcome, (VmError, Box<TurnTrace>)> {
         store.reset_read_set();
 
         let lua = create_stripped_luau().map_err(|e| (e, Box::new(TurnTrace::default())))?;
-        let ctx = RefCell::new(TurnContext::new(store, host));
+        let ctx = RefCell::new(
+            TurnContext::new_rooted(store, host, session_root_timeline)
+                .map_err(|e| (e, Box::new(TurnTrace::default())))?,
+        );
 
         let mut tripped_flag = None;
         let exec_result = lua.scope(|scope| {

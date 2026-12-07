@@ -28,6 +28,32 @@ fn shell_caps(network_hosts: &[&str]) -> CapabilitySet {
 }
 
 #[test]
+fn default_llm_config_uses_generous_max_tokens_and_validates_effort() {
+    let cfg = BasisConfig::default();
+    assert_eq!(cfg.llm.max_tokens, 32_768);
+    assert_eq!(cfg.llm.effort, None);
+    assert!(cfg.validate().is_ok());
+
+    let parsed = BasisConfig::from_toml_str(
+        r#"
+[llm]
+model = "claude-opus-5-5"
+max_tokens = 16384
+effort = "medium"
+"#,
+    )
+    .expect("valid llm config must parse");
+    assert_eq!(parsed.llm.max_tokens, 16_384);
+    assert_eq!(parsed.llm.effort.as_deref(), Some("medium"));
+
+    let zero_tokens = BasisConfig::from_toml_str("[llm]\nmax_tokens = 0\n");
+    assert!(matches!(zero_tokens, Err(HostError::ConfigInvalid(_))));
+
+    let empty_effort = BasisConfig::from_toml_str("[llm]\neffort = \"   \"\n");
+    assert!(matches!(empty_effort, Err(HostError::ConfigInvalid(_))));
+}
+
+#[test]
 fn config_validates_network_patterns_and_shell_effect_approvals() {
     let valid = BasisConfig::from_toml_str(
         r#"
@@ -576,4 +602,166 @@ ro_approval = "auto"
         matches!(res, Err(HostError::ApprovalRequired { .. })),
         "when OS sandbox is unavailable, mode='ro' must fail closed to ApprovalRequired, got: {res:?}"
     );
+}
+
+#[test]
+fn fork_approval_auto_allows_writes_on_fork_while_requiring_human_on_main_and_respecting_deny() {
+    let overlays_tmp = TempDir::new().unwrap();
+    let main_ws = TempDir::new().unwrap();
+    fs::write(main_ws.path().join("note.txt"), "hello world\n").unwrap();
+
+    // [actions.shell] rejects fork_approval (must use rw_fork_approval).
+    let bad_shell = BasisConfig::from_toml_str("[actions.shell]\nfork_approval = \"auto\"\n");
+    assert!(matches!(bad_shell, Err(HostError::ConfigInvalid(_))));
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.write_file]
+approval = "human"
+
+[actions.edit_file]
+approval = "human"
+
+[actions.external_hook]
+command = ["echo", "external"]
+approval = "human"
+
+[actions.blocked_action]
+command = ["echo", "nope"]
+approval = "deny"
+fork_approval = "auto"
+"#,
+    )
+    .expect("fork_approval config must parse");
+
+    // Overlay-local FS primitives default to Auto on forks without extra config.
+    assert_eq!(
+        cfg.approval_for_timeline("write_file", false),
+        ApprovalPolicy::Human
+    );
+    assert_eq!(
+        cfg.approval_for_timeline("write_file", true),
+        ApprovalPolicy::Auto
+    );
+    assert_eq!(
+        cfg.approval_for_timeline("edit_file", true),
+        ApprovalPolicy::Auto
+    );
+    // Custom / external actions inherit `approval` on forks (never auto-approved implicitly).
+    assert_eq!(
+        cfg.approval_for_timeline("external_hook", true),
+        ApprovalPolicy::Human
+    );
+    // Top-level Deny always wins over fork_approval.
+    assert_eq!(
+        cfg.approval_for_timeline("blocked_action", true),
+        ApprovalPolicy::Deny
+    );
+    // Explicit fork_approval = "human" tightens a fork back to Human.
+    let tightened = BasisConfig::from_toml_str(
+        "[actions.write_file]\napproval = \"human\"\nfork_approval = \"human\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        tightened.approval_for_timeline("write_file", true),
+        ApprovalPolicy::Human
+    );
+
+    let overlays = Arc::new(Mutex::new(
+        OverlayManager::new(overlays_tmp.path(), main_ws.path()).unwrap(),
+    ));
+    overlays.lock().unwrap().fork_overlay("main", "feat").unwrap();
+    let active = Arc::new(Mutex::new("main".to_owned()));
+    let mut driver = HostActionDriver::new(
+        cfg,
+        Arc::clone(&overlays),
+        Arc::clone(&active),
+        ShellSandboxMode::AllowUnsandboxedFallback,
+    );
+    let caps = shell_caps(&[]);
+
+    // On main: write_file requires human approval.
+    let main_write = driver.execute_host(
+        &ActionRequest {
+            action: "write_file".to_owned(),
+            args: json!({ "path": "out.txt", "content": "main\n" }),
+        },
+        &caps,
+    );
+    assert!(matches!(main_write, Err(HostError::ApprovalRequired { .. })));
+
+    // On isolated CoW fork: write_file and edit_file auto-succeed without human approval.
+    driver.set_active_timeline("feat").unwrap();
+    driver
+        .execute_host(
+            &ActionRequest {
+                action: "write_file".to_owned(),
+                args: json!({ "path": "out.txt", "content": "fork\n" }),
+            },
+            &caps,
+        )
+        .expect("write_file with fork_approval = 'auto' must succeed on fork");
+    driver
+        .execute_host(
+            &ActionRequest {
+                action: "edit_file".to_owned(),
+                args: json!({ "path": "note.txt", "old_str": "world", "new_str": "fork" }),
+            },
+            &caps,
+        )
+        .expect("edit_file with fork_approval = 'auto' must succeed on fork");
+
+    // Main workspace must remain untouched.
+    assert!(!main_ws.path().join("out.txt").exists());
+    assert_eq!(
+        fs::read_to_string(main_ws.path().join("note.txt")).unwrap(),
+        "hello world\n"
+    );
+}
+
+#[test]
+fn proxy_sandbox_injects_node_use_env_proxy() {
+    let overlays_tmp = TempDir::new().unwrap();
+    let main_ws = TempDir::new().unwrap();
+
+    let cfg = BasisConfig::from_toml_str(
+        r#"
+[actions.shell]
+ro_approval = "auto"
+
+[network]
+auto_hosts = ["example.com"]
+"#,
+    )
+    .unwrap();
+
+    let overlays = Arc::new(Mutex::new(
+        OverlayManager::new(overlays_tmp.path(), main_ws.path()).unwrap(),
+    ));
+    let active = Arc::new(Mutex::new("main".to_owned()));
+    let mut driver = HostActionDriver::new(
+        cfg,
+        overlays,
+        active,
+        ShellSandboxMode::AllowUnsandboxedFallback,
+    );
+    let caps = shell_caps(&["example.com"]);
+
+    let out = driver
+        .execute_host(
+            &ActionRequest {
+                action: "shell".to_owned(),
+                args: json!({
+                    "cmd": "printf 'NODE_USE_ENV_PROXY=%s' \"$NODE_USE_ENV_PROXY\"",
+                    "net": true,
+                    "hosts": ["example.com"]
+                }),
+            },
+            &caps,
+        )
+        .expect("proxy-enabled shell command must succeed");
+
+    let val: serde_json::Value = serde_json::from_slice(&out.payload).unwrap();
+    assert_eq!(val["exit_code"], 0);
+    assert_eq!(val["stdout"], "NODE_USE_ENV_PROXY=1");
 }

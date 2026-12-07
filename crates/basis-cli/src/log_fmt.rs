@@ -274,6 +274,12 @@ fn format_entry(out: &mut String, entry: &AuditEntry, a: &Ansi, full: bool) {
         ));
     }
     telemetry.push(format_usd_cents(entry.usd_cents));
+    let abnormal_stop = entry
+        .stop_reason
+        .as_deref()
+        .filter(|sr| *sr != "end_turn")
+        .map(|sr| format!(" · {}", a.bold_yellow(&format!("stop={sr}"))))
+        .unwrap_or_default();
 
     let turn_label = a.bold(&format!("Turn {}", entry.turn));
     let timeline_label = a.dim(&entry.timeline);
@@ -281,7 +287,7 @@ fn format_entry(out: &mut String, entry: &AuditEntry, a: &Ansi, full: bool) {
 
     let _ = writeln!(
         out,
-        "{icon} {turn_label}  {timeline_label}  {badge}   {right_meta}"
+        "{icon} {turn_label}  {timeline_label}  {badge}   {right_meta}{abnormal_stop}"
     );
 
     let rail_s = a.dim("│");
@@ -289,10 +295,18 @@ fn format_entry(out: &mut String, entry: &AuditEntry, a: &Ansi, full: bool) {
     if full {
         let vp_hex = entry.viewport_hash.to_hex();
         let vp_short = short_prefix(&vp_hex, 12);
+        let stop_meta = entry
+            .stop_reason
+            .as_deref()
+            .map(|sr| format!(" · stop={sr}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
             "{rail_s}  {}",
-            a.dim(&format!("pin={} · viewport={vp_short}", entry.snapshot_pin))
+            a.dim(&format!(
+                "pin={} · viewport={vp_short}{stop_meta}",
+                entry.snapshot_pin
+            ))
         );
     }
 

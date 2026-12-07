@@ -20,7 +20,7 @@ use basis_vm::{
 
 use crate::audit::{AuditEntry, AuditLog, AuditOutcomeSummary};
 use crate::events::{PinnedLensSummary, RuntimeEvent, ViewportSummary};
-use crate::llm::{extract_luau_block, LlmClient, TokenUsage};
+use crate::llm::{extract_luau_block_from_response, LlmClient, TokenUsage};
 use crate::projection::{
     format_projected_slice, load_projection_rules, match_projection_rules, ProjectionRule,
     TurnSignals, DEFAULT_MAX_PROJECTION_BYTES,
@@ -73,6 +73,7 @@ struct PendingApproval {
     approved_calls: Vec<(String, serde_json::Value)>,
     script: String,
     viewport_hash: Hash,
+    stop_reason: Option<String>,
 }
 
 /// Configuration bundle for constructing a [`BasisRuntime`].
@@ -100,6 +101,7 @@ pub struct BasisRuntime<L: LlmClient + 'static> {
     projections_dir: PathBuf,
     projection_rules: Vec<ProjectionRule>,
     overlays: Arc<Mutex<OverlayManager>>,
+    session_root_timeline: String,
     active_timeline: Arc<Mutex<String>>,
     sandbox_mode: ShellSandboxMode,
     mcp: Arc<Mutex<McpManager>>,
@@ -133,6 +135,10 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         let overlays_root = runtime_cfg.store_root.join("overlays");
         let mut overlays = OverlayManager::new(&overlays_root, &runtime_cfg.workspace_root)?;
         let active_name = store.active_timeline().name().to_owned();
+        let session_root_timeline = store
+            .capability_root_timeline_for(&active_name)?
+            .name()
+            .to_owned();
         if active_name != "main" {
             if store.active_timeline().parent().is_none() {
                 // Spawned child runtime whose root timeline is named after the child
@@ -182,6 +188,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             projections_dir,
             projection_rules,
             overlays: Arc::new(Mutex::new(overlays)),
+            session_root_timeline,
             active_timeline: Arc::new(Mutex::new(active_name)),
             sandbox_mode: runtime_cfg.sandbox_mode,
             mcp,
@@ -424,6 +431,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         }
         self.store.set_ephemeral_mode(true);
         self.store.checkout_ephemeral(child_timeline.name())?;
+        self.session_root_timeline = child_timeline.name().to_owned();
         {
             let mut active = self.active_timeline.lock().map_err(|_| {
                 RuntimeError::Config("active timeline mutex poisoned".to_owned())
@@ -761,7 +769,8 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             .cumulative_cache_read_tokens
             .saturating_add(usage.cache_read_input_tokens);
 
-        let script = match extract_luau_block(&response.raw_text) {
+        let stop_reason = response.stop_reason.clone();
+        let script = match extract_luau_block_from_response(&response) {
             Ok(script) => script,
             Err(RuntimeError::ProtocolError(msg)) => {
                 self.last_turn_error = Some(msg.clone());
@@ -772,6 +781,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     Vec::new(),
                     usage,
                     usd_cents,
+                    stop_reason,
                     AuditOutcomeSummary::Error { message: msg.clone() },
                 )?;
                 let outcome = StepOutcome::Continue {
@@ -802,6 +812,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             rendered.viewport_hash,
             usage,
             usd_cents,
+            stop_reason,
             Vec::new(),
         ) {
             Ok(o) => o,
@@ -921,6 +932,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             pending.viewport_hash,
             TokenUsage::default(),
             0,
+            pending.stop_reason,
             pending.approved_calls,
         )
     }
@@ -959,6 +971,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         viewport_hash: Hash,
         usage: TokenUsage,
         usd_cents: u64,
+        stop_reason: Option<String>,
         approved_calls: Vec<(String, serde_json::Value)>,
     ) -> Result<StepOutcome, RuntimeError> {
         self.last_turn_error = None;
@@ -1031,9 +1044,12 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             spawner: &mut spawner,
         };
 
-        let eval_res = self
-            .vm
-            .eval_turn_with_trace(&script, &mut self.store, &mut host);
+        let eval_res = self.vm.eval_turn_with_session_root(
+            &script,
+            &mut self.store,
+            &mut host,
+            &self.session_root_timeline,
+        );
         self.cumulative_total_tokens = self
             .cumulative_total_tokens
             .saturating_add(spawner.child_total_tokens);
@@ -1061,6 +1077,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     viewport_hash,
                     usage,
                     usd_cents,
+                    stop_reason,
                 )
             }
             Err((VmError::ApprovalRequired { action, args }, trace)) => {
@@ -1078,6 +1095,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     approved_calls,
                     script: script.clone(),
                     viewport_hash,
+                    stop_reason: stop_reason.clone(),
                 });
                 let audit_entry = self.record_audit(
                     viewport_hash,
@@ -1086,6 +1104,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     Vec::new(),
                     usage,
                     usd_cents,
+                    stop_reason,
                     AuditOutcomeSummary::ApprovalRequired {
                         action: action.clone(),
                     },
@@ -1123,6 +1142,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     Vec::new(),
                     usage,
                     usd_cents,
+                    stop_reason,
                     AuditOutcomeSummary::Error { message: err_msg },
                 )?;
                 Ok(StepOutcome::Continue {
@@ -1141,6 +1161,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         viewport_hash: Hash,
         usage: TokenUsage,
         usd_cents: u64,
+        stop_reason: Option<String>,
     ) -> Result<StepOutcome, RuntimeError> {
         // Expire any ephemeral pins from earlier turns before applying this turn's unpins/pins.
         let _ = self.viewport.expire_ephemeral_pins(self.turn_number);
@@ -1188,6 +1209,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     outcome.pinned_lenses,
                     usage,
                     usd_cents,
+                    stop_reason,
                     AuditOutcomeSummary::Continue,
                 )?;
                 return Ok(StepOutcome::Continue {
@@ -1203,6 +1225,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 outcome.pinned_lenses,
                 usage,
                 usd_cents,
+                stop_reason,
                 AuditOutcomeSummary::Done {
                     summary: summary.clone(),
                     cell_id: done_cell.id(),
@@ -1227,6 +1250,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                     outcome.pinned_lenses,
                     usage,
                     usd_cents,
+                    stop_reason,
                     AuditOutcomeSummary::Continue,
                 )?;
                 return Ok(StepOutcome::Continue {
@@ -1242,6 +1266,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
                 outcome.pinned_lenses,
                 usage,
                 usd_cents,
+                stop_reason,
                 AuditOutcomeSummary::Reply {
                     messages: outcome.replies.clone(),
                 },
@@ -1261,6 +1286,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             outcome.pinned_lenses,
             usage,
             usd_cents,
+            stop_reason,
             AuditOutcomeSummary::Continue,
         )?;
         Ok(StepOutcome::Continue {
@@ -1355,6 +1381,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
         pinned_lenses: Vec<CellId>,
         usage: TokenUsage,
         usd_cents: u64,
+        stop_reason: Option<String>,
         outcome: AuditOutcomeSummary,
     ) -> Result<AuditEntry, RuntimeError> {
         let snapshot_pin = format!("turn-{}", self.turn_number);
@@ -1370,6 +1397,7 @@ impl<L: LlmClient + 'static> BasisRuntime<L> {
             pinned_lenses,
             usage,
             usd_cents,
+            stop_reason,
             outcome,
         };
         self.audit_log.append(&entry)?;

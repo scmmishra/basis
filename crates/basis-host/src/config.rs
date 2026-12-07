@@ -11,7 +11,7 @@ const ORACLE_HASH_DOMAIN: &[u8] = b"basis.oracle.v1";
 const DEFAULT_ORACLE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_LLM_MODEL: &str = "claude-opus-5-5";
-const DEFAULT_LLM_MAX_TOKENS: u32 = 4096;
+const DEFAULT_LLM_MAX_TOKENS: u32 = 32_768;
 const DEFAULT_VIEWPORT_TOKEN_BUDGET: usize = 32_000;
 const DEFAULT_MAX_PINNED_CELL_TOKENS: usize = 4_000;
 const DEFAULT_MCP_TIMEOUT_SECS: u64 = 30;
@@ -41,8 +41,13 @@ const fn default_mcp_timeout_secs() -> u64 {
 pub struct LlmConfig {
     #[serde(default = "default_llm_model")]
     pub model: String,
+    /// Per-turn output token ceiling passed to the Anthropic Messages API (`max_tokens`).
+    /// Must leave headroom for models that spend thinking tokens inside `max_tokens`.
     #[serde(default = "default_llm_max_tokens")]
     pub max_tokens: u32,
+    /// Optional Anthropic `output_config.effort` dial (e.g. `"low"`, `"medium"`, `"high"`, `"max"`).
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default = "default_viewport_token_budget")]
     pub viewport_token_budget: usize,
     /// Soft per-cell token warning threshold in the Viewport.
@@ -55,6 +60,7 @@ impl Default for LlmConfig {
         Self {
             model: default_llm_model(),
             max_tokens: default_llm_max_tokens(),
+            effort: None,
             viewport_token_budget: default_viewport_token_budget(),
             max_pinned_cell_tokens: default_max_pinned_cell_tokens(),
         }
@@ -133,6 +139,10 @@ pub struct ActionConfig {
     /// Approval gate policy (`auto`, `human`, or `deny`).
     #[serde(default = "default_action_approval")]
     pub approval: ApprovalPolicy,
+    /// Optional approval override when running inside an isolated CoW fork (`timeline != "main"`).
+    /// Ignored when top-level `approval = "deny"`.
+    #[serde(default)]
+    pub fork_approval: Option<ApprovalPolicy>,
     /// Optional hard timeout in seconds (defaults to 30s).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -162,6 +172,7 @@ impl Default for ActionConfig {
             driver: None,
             description: None,
             approval: default_action_approval(),
+            fork_approval: None,
             timeout_secs: None,
             network: false,
             ro_approval: None,
@@ -281,8 +292,20 @@ impl BasisConfig {
         Ok(cfg)
     }
 
-    /// Validates structural invariants across configured network hosts, MCP servers, actions, and oracles.
+    /// Validates structural invariants across configured LLM settings, network hosts, MCP servers, actions, and oracles.
     pub fn validate(&self) -> Result<(), HostError> {
+        if self.llm.max_tokens == 0 {
+            return Err(HostError::ConfigInvalid(
+                "llm.max_tokens must be > 0".to_owned(),
+            ));
+        }
+        if let Some(effort) = self.llm.effort.as_deref() {
+            if effort.trim().is_empty() {
+                return Err(HostError::ConfigInvalid(
+                    "llm.effort must not be empty when set".to_owned(),
+                ));
+            }
+        }
         for pat in &self.network.auto_hosts {
             basis_core::validate_host_pattern(pat).map_err(|e| {
                 HostError::ConfigInvalid(format!("network.auto_hosts invalid pattern '{pat}': {e}"))
@@ -354,6 +377,12 @@ impl BasisConfig {
                     "action '{name}' may not declare shell effect approvals (ro_approval/rw_approval/rw_fork_approval/net_approval are valid only under [actions.shell])"
                 )));
             }
+            if name == "shell" && action.fork_approval.is_some() {
+                return Err(HostError::ConfigInvalid(
+                    "action 'shell' should use 'rw_fork_approval' instead of 'fork_approval'"
+                        .to_owned(),
+                ));
+            }
         }
 
         for (name, oracle) in &self.oracles {
@@ -391,6 +420,34 @@ impl BasisConfig {
             "read_file" | "write_file" | "edit_file" | "shell" => ApprovalPolicy::Auto,
             _ => ApprovalPolicy::Deny,
         }
+    }
+
+    /// Resolves the effective [`ApprovalPolicy`] for `action`, honoring `fork_approval`
+    /// when `is_fork == true` (unless top-level `approval` is `Deny`).
+    ///
+    /// Built-in overlay-local filesystem primitives (`read_file`, `write_file`, `edit_file`)
+    /// default to [`ApprovalPolicy::Auto`] inside an isolated CoW fork (matching `shell`'s
+    /// `rw_fork_approval` default) unless top-level `approval` is `Deny` or `fork_approval`
+    /// explicitly overrides it. Custom and MCP actions inherit `approval` on forks so external
+    /// side effects are never auto-approved implicitly.
+    #[must_use]
+    pub fn approval_for_timeline(&self, action: &str, is_fork: bool) -> ApprovalPolicy {
+        let is_overlay_fs_primitive = matches!(action, "read_file" | "write_file" | "edit_file");
+        if let Some(cfg) = self.actions.get(action) {
+            if matches!(cfg.approval, ApprovalPolicy::Deny) {
+                return ApprovalPolicy::Deny;
+            }
+            if is_fork {
+                if let Some(fork_policy) = cfg.fork_approval {
+                    return fork_policy;
+                }
+                if is_overlay_fs_primitive {
+                    return ApprovalPolicy::Auto;
+                }
+            }
+            return cfg.approval;
+        }
+        self.approval_for(action)
     }
 
     /// Returns `true` if `action` explicitly opted into outbound network access via

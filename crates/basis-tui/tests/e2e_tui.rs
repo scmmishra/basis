@@ -169,6 +169,7 @@ async fn e2e_14_tui_event_stream_and_responsive_layout() {
                 pinned_lenses: vec![clean_pin_id, stale_pin_id],
                 usage: TokenUsage::default(),
                 usd_cents: 4,
+                stop_reason: None,
                 outcome: AuditOutcomeSummary::Reply {
                     messages: vec!["ok".to_owned()],
                 },
@@ -408,6 +409,7 @@ fn e2e_31_tui_slash_commands_without_llm_spend() {
             pinned_lenses: vec![plan_cell.id()],
             usage: TokenUsage::default(),
             usd_cents: 0,
+            stop_reason: None,
             outcome: AuditOutcomeSummary::Reply {
                 messages: vec!["ok".to_owned()],
             },
@@ -511,6 +513,7 @@ fn e2e_32_tui_wide_character_and_markdown_wrapping() {
                 pinned_lenses: vec![pin_id],
                 usage: TokenUsage::default(),
                 usd_cents: 1,
+                stop_reason: None,
                 outcome: AuditOutcomeSummary::Done {
                     summary: prose.clone(),
                     cell_id: pin_id,

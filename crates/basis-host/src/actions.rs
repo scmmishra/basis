@@ -140,9 +140,10 @@ impl HostActionDriver {
             return self.execute_shell_request(request, capabilities);
         }
 
-        // 3. basis.toml approval policy gate for non-shell actions.
+        // 3. basis.toml approval policy gate for non-shell actions (honoring `fork_approval` on forks).
+        let is_fork = self.current_timeline()? != "main";
         self.enforce_approval_policy(
-            self.config.approval_for(&request.action),
+            self.config.approval_for_timeline(&request.action, is_fork),
             &request.action,
             &request.args,
         )?;
@@ -1041,6 +1042,11 @@ pub fn apply_file_mutations(
                     invalidated.extend(stale_deps);
                 }
                 Provenance::Verified | Provenance::Inferred => {
+                    if let Ok(existing_blob) = store.read_blob(cell.payload_ref()) {
+                        if extract_observed_blake3(&existing_blob) == Some(m.blake3) {
+                            continue;
+                        }
+                    }
                     let stale = store.invalidate(cell.id())?;
                     invalidated.extend(stale);
                 }
